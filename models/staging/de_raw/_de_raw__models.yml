@@ -1,0 +1,173 @@
+version: 2
+
+# Staging: 1:1 with de_raw. Explicit casts only; no joins, filters or business logic.
+# Tests marked `severity: warn` flag known data quality issues (see README) without
+# failing the build.
+
+models:
+  - name: stg_de_raw__responses
+    description: One row per question a pupil answered in a session. 1:1 with `de_raw.responses`.
+    columns:
+      - name: response_id
+        description: Primary key. One answer to one question.
+        data_tests:
+          - unique
+          - not_null
+      - name: pupil_id
+        description: The pupil who answered.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__pupils')
+                field: pupil_id
+              config:
+                severity: warn
+      - name: session_id
+        description: The assessment sitting this answer belongs to.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__assessment_sittings')
+                field: session_id
+              config:
+                severity: warn
+      - name: session_type
+        description: >
+          Session type as recorded on the response. Always `MOCK_TEST` in the source,
+          which doesn't match `assessment_sittings.session_type` (see README).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["MOCK_TEST"]
+      - name: question_id
+        description: The question answered.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__course_hierarchy')
+                field: question_id
+              config:
+                severity: warn
+      - name: is_correct
+        description: True if the pupil answered the question correctly.
+        data_tests:
+          - not_null
+      - name: is_no_attempt
+        description: True if the pupil was shown the question but did not attempt it.
+      - name: seconds_taken
+        description: Time spent on the question, in seconds.
+      - name: question_number
+        description: Position of the question within the session.
+      - name: answered_at
+        description: When the answer was submitted. The event timestamp for point-in-time logic.
+        data_tests:
+          - not_null
+
+  - name: stg_de_raw__assessment_sittings
+    description: One row per assessment a pupil sat. 1:1 with `de_raw.assessment_sittings`.
+    columns:
+      - name: session_id
+        description: Primary key. One pupil's sitting of one assessment.
+        data_tests:
+          - unique
+          - not_null
+      - name: pupil_id
+        description: The pupil who sat the assessment.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__pupils')
+                field: pupil_id
+              config:
+                severity: warn
+      - name: assessment_id
+        description: The assessment that was sat. Many sittings share one assessment.
+        data_tests:
+          - not_null
+      - name: session_type
+        description: Kind of session.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["summative_assessment", "entrance_exam", "mock_session"]
+      - name: style
+        description: How questions were served.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["fixed_question", "survey", "non_adaptive", "adaptive"]
+      - name: year_group_at_sitting
+        description: >
+          The pupil's school year group when they sat the assessment. Valid UK year groups
+          are 1–13. Out-of-range values exist in the source (see README).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+                quote: false
+              config:
+                severity: warn
+      - name: total_questions
+        description: Number of questions in the assessment.
+      - name: is_complete
+        description: True if the pupil finished the assessment.
+      - name: is_deleted
+        description: Soft-delete flag. Kept in staging; filter downstream.
+      - name: started_at
+        description: When the sitting started. Nullable in the source (see README).
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: finished_at
+        description: When the sitting finished. Null if not finished.
+
+  - name: stg_de_raw__pupils
+    description: One row per pupil. 1:1 with `de_raw.pupils`.
+    columns:
+      - name: pupil_id
+        description: Primary key.
+        data_tests:
+          - unique
+          - not_null
+      - name: is_deleted
+        description: Soft-delete flag. Kept in staging; filter downstream.
+
+  - name: stg_de_raw__course_hierarchy
+    description: >
+      One row per question, placing it in the subject → topic → subtopic hierarchy.
+      1:1 with `de_raw.course_hierarchy`.
+    columns:
+      - name: question_id
+        description: Primary key.
+        data_tests:
+          - unique
+          - not_null
+      - name: atom_id
+        description: Identifier of the Atom content item the question belongs to (meaning undocumented in the source).
+      - name: subtopic_id
+        description: Subtopic the question belongs to.
+      - name: topic_id
+        description: Topic the subtopic belongs to.
+      - name: subject_id
+        description: Subject the topic belongs to. 1:1 with `subject_name`.
+        data_tests:
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - English
+                  - Maths
+                  - Non-Verbal Reasoning
+                  - Verbal Reasoning
+                  - Science
+                  - Screeners
+                  - Wellbeing

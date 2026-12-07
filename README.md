@@ -68,6 +68,20 @@ _TODO_
 
 ## Data quality issues
 
+Found while profiling the raw tables (aggregate queries only) and while building staging. Tests marked "warn" flag the issue without failing the build.
+
+| # | Issue | Size | Decision |
+|---|---|---|---|
+| 1 | `responses.session_type` is always `MOCK_TEST`, but `assessment_sittings.session_type` is `summative_assessment` / `entrance_exam` / `mock_session`. | all 63,707 responses | Treat `assessment_sittings.session_type` as authoritative. Both are kept as found in staging. |
+| 2 | `(session_id, question_id)` is not unique in `responses`: some questions were answered more than once in the same session. | 63,707 rows, 61,296 distinct pairs | Not deduped in staging (`response_id` is unique). Decide downstream which attempt counts. |
+| 3 | Responses whose `session_id` has no row in `assessment_sittings`. | 1,433 responses, 56 sessions, 44 pupils (Nov 2025 to Jun 2026) | Kept in staging; relationship test at warn. Downstream models that need sitting metadata will drop them. |
+| 4 | `year_group_at_sitting` includes 14 and 15, which aren't UK year groups (valid range 1 to 13). | 15 sittings | Accepted-values test at warn. Year 11 (10 sittings) is valid but unexpected for primary data. |
+| 5 | `assessment_sittings.started_at` is null. | 12 sittings | Not-null test at warn. |
+| 6 | Only 181 of 242 pupils have any sitting. | 61 pupils | Not an error; those pupils will have no score. |
+
+## Assumptions
+
+- Staging is 1:1 with `de_raw`: explicit casts, no renames (the raw names are already clear), no joins and no filters. Soft-deleted rows (`is_deleted`) are kept in staging and filtered downstream, so point-in-time logic can decide how to treat them.
 Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_01`–`profile_07`), run against `de_raw` on 2026-12-07. To re-run one, compile it with `dbt compile -s <name>`, then run `bq query --use_legacy_sql=false --location=europe-west2 < target/compiled/atom_sats/analyses/<name>.sql`. The handling column is a **proposal**, to be confirmed when the staging models are built.
 
 **Clean.** No exact duplicate rows. Primary keys are unique and non-null: `response_id`, `session_id`, `pupil_id`, and `question_id` in `course_hierarchy`, which has one row per question with exactly one atom → subtopic → topic → subject. Subject labels have no variants: 7 subjects, each with a 1:1 `subject_id`↔`subject_name`. Every response points to a known pupil and question, and every sitting points to a known pupil. No rows are soft-deleted (`is_deleted` is false everywhere). No response has `is_correct` and `is_no_attempt` both true. No nulls apart from those listed below.
