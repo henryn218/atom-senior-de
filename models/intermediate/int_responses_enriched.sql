@@ -2,11 +2,26 @@
     One row per response, enriched with its sitting, question hierarchy and pupil.
     Enrichment only: no dedupe, no filters, no scoring rules (those live in marts).
 
-    Incremental: insert_overwrite on daily answered_at partitions. Each run rebuilds
-    the last `responses_lookback_days` days (default 3) before the latest day already
-    loaded. The window is anchored to the table's own max(answered_at), not the wall
-    clock, and truncated to a day boundary so that whole partitions are replaced.
+    Incremental: insert_overwrite on daily answered_at partitions. Two modes:
+
+    - Normal run: rebuilds the last `responses_lookback_days` days (default 3) before
+      the latest day already loaded. The window is anchored to the table's own
+      max(answered_at), not the wall clock, and truncated to a day boundary so that
+      whole partitions are replaced. Only days that have rows in the window are
+      replaced (dynamic partitions).
+
+    - Backfill run (vars `backfill_start_date` and `backfill_end_date`, inclusive):
+      reloads exactly those days. The days are passed as static `partitions`, so every
+      listed day is cleared and rewritten, including days that are now empty.
+
+    A first build or --full-refresh ignores both and loads everything.
 -#}
+
+{%- set backfill_days = get_backfill_days() -%}
+{%- set backfill_partitions = [] -%}
+{%- for day in backfill_days -%}
+    {%- do backfill_partitions.append("timestamp('" ~ day ~ "')") -%}
+{%- endfor -%}
 
 {{
     config(
@@ -17,6 +32,7 @@
             'data_type': 'timestamp',
             'granularity': 'day',
         },
+        partitions=(backfill_partitions if backfill_partitions else none),
         cluster_by=['pupil_id', 'subject_id'],
         on_schema_change='fail',
     )
@@ -38,7 +54,13 @@ responses as (
         answered_at
     from {{ ref('stg_de_raw__responses') }}
 
-    {% if is_incremental() %}
+    {% if is_incremental() and backfill_days %}
+        -- backfill: exactly the requested days
+        where
+            answered_at >= timestamp('{{ backfill_days[0] }}')
+            and answered_at < timestamp_add(timestamp('{{ backfill_days[-1] }}'), interval 1 day)
+    {% elif is_incremental() %}
+        -- normal run: lookback window before the latest loaded day
         where answered_at >= (
             select
                 timestamp_sub(

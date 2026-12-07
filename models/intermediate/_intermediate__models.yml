@@ -19,7 +19,13 @@ models:
       `responses_lookback_days` (var, default 3) days before the latest day already loaded.
       The window is anchored to the table's own data, not the wall clock, so re-runs give
       the same result. Late responses beyond the window, and changes to sittings, pupils or
-      the hierarchy, reach older partitions only on `--full-refresh`.
+      the hierarchy, reach older partitions only through a backfill or `--full-refresh`.
+
+
+      **Backfill.** Set the vars `backfill_start_date` and `backfill_end_date` (inclusive,
+      'YYYY-MM-DD') to reload exactly those days. They are passed as static partitions, so
+      every listed day is cleared and rewritten, including days that are now empty. See the
+      README, "Backfilling corrected history".
     data_tests:
       - dbt_utils.equal_rowcount:
           arguments:
