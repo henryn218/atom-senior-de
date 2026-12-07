@@ -171,7 +171,23 @@ All published by the Standards and Testing Agency on GOV.UK, Crown copyright, [O
 ## Point-in-time and idempotency
 
 - **`int_responses_enriched` is re-runnable.** The incremental window is anchored to the table's own latest `answered_at`, not to `current_timestamp()`, so two runs over the same data rebuild the same partitions with the same rows. The window starts `responses_lookback_days` (dbt var, default 3) days before the latest loaded day, truncated to midnight. `insert_overwrite` replaces whole daily partitions, so a mid-day cutoff would silently drop the start of that day. Event timestamps (`answered_at`, sitting start and finish) are carried through untouched, so marts can rebuild any `as_of` date.
-- **What the lookback doesn't catch.** A response that arrives more than the lookback after its `answered_at`, or a change to a sitting, pupil or question's hierarchy, doesn't reach partitions older than the window until `dbt build --full-refresh -s int_responses_enriched` is run.
+- **Idempotent, but dependent on run history.** Rerunning on unchanged staging rewrites the same partitions with the same rows. The incremental table can still drift from what a full rebuild would produce, when staging changes outside the lookback window. That covers late responses, corrected history, and changes to sittings, pupils or the hierarchy (each response is joined once, when its day is loaded). A normal run also only replaces days that have rows in the window, so a day whose rows were all removed keeps its old rows. A backfill run (below) or `--full-refresh` brings the table back into line with staging.
+- **Known risk:** a response with a far-future `answered_at`, such as a clock error, would move the window anchor (`max(answered_at)`) forward. Later runs would then stop reloading recent days. See "What I'd do next".
+
+### Backfilling corrected history
+
+When rows for a past period are corrected in the source, reload exactly those days, and rebuild everything downstream (`+`) for them:
+
+```bash
+uv run dbt build -s int_responses_enriched+ \
+  --vars '{backfill_start_date: "2026-03-01", backfill_end_date: "2026-03-31"}'
+```
+
+- Both dates are inclusive UTC days. The macro `get_backfill_days` turns them into a list of days, and stops the run at compile time if only one is set, a date doesn't parse, or the end is before the start.
+- The days are passed to `insert_overwrite` as **static partitions**. dbt then runs a `merge` that deletes every row in those days and inserts the newly selected rows, so days that are now empty are cleared too. A normal run's dynamic partitions can't do that.
+- Responses whose `answered_at` was itself corrected must have both the old and the new day inside the range. If the old day is outside, the `unique` test on `response_id` fails.
+- If the correction is to a dimension (a sitting, pupil or question), backfill the days whose responses it touches, or use `--full-refresh` if that is unclear.
+- Use `--full-refresh` when the affected period is unknown.
 
 ## Scaling to production volumes
 
@@ -245,6 +261,7 @@ _TODO_
 
 ## What I'd do next
 
+- **Guard the incremental window anchor.** Add a warn-level test that `answered_at` is not in the future (tests may use the current time, business logic may not). Or cap the anchor at the latest plausible day, so one bad timestamp can't freeze the window.
 - **Keep `int_responses_enriched` in step with late data and dimension changes.** Schedule a periodic `--full-refresh`, or switch to a `merge` that also rebuilds responses whose sitting, pupil or question changed. Partition `de_raw.responses` on `answered_at` so that incremental runs stop scanning the whole source.
 
 - **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
