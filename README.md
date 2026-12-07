@@ -56,7 +56,7 @@ Incomplete sittings still count, for the questions actually answered. Abandoning
 
 #### 2. Subject → KS2 paper
 
-Use the proxy mapping under Assumptions, held in a small seed (`atom_subject_ks2_paper`): English → reading, Verbal Reasoning → GPS, Maths and Science → maths. **Open: Non-Verbal Reasoning.** Proposal: maths, because pattern, sequence and spatial reasoning are closer to the maths paper than to either English paper. Each output row carries `ks2_subject_code` and an `is_proxy_paper` flag, so Science-as-maths is never read as a like-for-like score.
+Use the proxy mapping under Assumptions, held in a small seed (`atom_subject_ks2_paper`): English → reading, Verbal Reasoning → GPS, and Maths, Science and Non-Verbal Reasoning → maths. Each output row carries `ks2_subject_code` and an `is_proxy_paper` flag, so Science-as-maths is never read as a like-for-like score.
 
 #### 3. % correct: pooled over a trailing 365-day window
 
@@ -98,9 +98,9 @@ The threshold of 20 is a judgement and is set by a dbt var. Below about 20 quest
 
 #### 6. Assumptions this rests on
 
-1. **Atom assessments are pitched at the pupil's year group,** so % correct on age-appropriate content can stand in for % correct on the end-of-KS2 paper. A Year 4 pupil's score is therefore "on track for X", not "would score X on the Year 6 paper today". This is the largest assumption: if difficulty isn't age-matched, scores for younger pupils will be inflated.
+1. **Atom assessments are pitched at the pupil's own year group.** The GOV.UK tables are calibrated for Year 6 pupils sitting Year 6 papers. Many pupils here are younger, and answer questions written for their year. The method assumes that how well a pupil does on work set for their year shows how well they will do on the Year 6 paper at the end of Year 6. For example, a Year 4 pupil who gets 80% of Year 4 maths right is given the score a Year 6 pupil would get for 80% of the KS2 maths paper. So a Year 4 pupil's score means "on track for X at the end of Year 6", not "would score X if they sat the paper today" (they would score much lower, having not yet been taught most of it). This is the largest assumption. If Atom's questions aren't matched to year group (say, Year 4 questions are easier for a Year 4 pupil than the KS2 paper is for a Year 6 pupil), scores for younger pupils will come out too high. Checking it needs data we don't have, such as Atom pupils' actual SATs results (see What I'd do next).
 2. **Atom % correct is comparable to KS2 % of marks.** KS2 questions carry 1–3 marks, whereas Atom questions are right or wrong. Each Atom question is treated as one mark.
-3. **The proxy papers are adequate** for subjects that have no KS2 test (Science, VR, NVR).
+3. **The proxy papers are adequate** for subjects that have no KS2 test of their own (Science, Verbal Reasoning, Non-Verbal Reasoning).
 
 #### 7. How it fits the table design (for the build PR)
 
@@ -180,7 +180,7 @@ Open questions from profiling, to be settled in the staging and marts work:
   | Science | Mathematics | KS2 science has no scaled-score test; Mathematics is the closest numerical/reasoning proxy |
   | Wellbeing | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
   | Screeners | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
-  | Non-Verbal Reasoning | _open: not yet mapped_ | Needs a decision |
+  | Non-Verbal Reasoning | Mathematics | Pattern, sequence and spatial reasoning (shapes, rotations, number-like series) are closest to the problem-solving and geometry in the maths paper; nothing in NVR is language-based, so neither English paper fits |
 
   The mapping lives in a seed, so it is explicit and easy to change. Each pupil gets one scaled score per Atom subject, and the score records which KS2 paper was used for scaling, so a proxy score is never confused with a like-for-like one.
   **Follow-up:** check whether any `topic_id` / `subtopic_id` in `course_hierarchy` can tell Reading apart from GPS content within English (and Verbal Reasoning). If so, English could be split across the two papers instead of being treated wholesale as Reading. See "What I'd do next".
@@ -193,6 +193,7 @@ _TODO_
 
 ## What I'd do next
 
+- **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
 - **Split English into Reading vs GPS.** Investigate whether `topic_id` / `subtopic_id` in `course_hierarchy` identify reading-comprehension vs grammar/punctuation/spelling content, and if so, replace the subject-level proxy mapping with a topic-level one.
 
 ## AI usage
