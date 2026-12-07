@@ -51,7 +51,22 @@ Reviewers assess **Structure** (what sits between raw and answer), **Judgement**
   - `pupils`: one row per pupil
   - `course_hierarchy`: one row per question → subtopic → topic → subject
 - Target: `atom-analytics-candidates.henry_naish` (env var `DBT_BQ_DATASET`; location **europe-west2**, same as `de_raw`). All models go into this one dataset; `macros/generate_schema_name.sql` ignores custom schemas.
-- Interpret tables as found. **Write down every ambiguity and data quality issue, and the decision taken**, in the README's Assumptions and Data quality sections.
+- Interpret tables as found (see source schemas below).
+
+### Source schemas (from `bq show`, metadata only)
+
+Row counts are as of 2026-12-07. No source is partitioned or clustered, and every column is NULLABLE, so nothing is enforced at source. These are the presumed grains. Profiling queries in `analyses/profile_*.sql` check them, and the findings live in the README's Data quality section.
+
+| Table | Rows | Presumed grain | Columns (type) |
+|---|---|---|---|
+| `responses` | ~63.7k | one row per `response_id` (a question answered in a sitting) | `response_id`, `pupil_id`, `session_id`, `session_type`, `question_id` (STRING); `is_correct`, `is_no_attempt` (BOOL); `seconds_taken`, `question_number` (INT64); `answered_at` (TIMESTAMP) |
+| `assessment_sittings` | ~2.5k | one row per `session_id` | `session_id`, `pupil_id`, `assessment_id`, `session_type`, `style` (STRING); `year_group_at_sitting`, `total_questions` (INT64); `is_complete`, `is_deleted` (BOOL); `started_at`, `finished_at` (TIMESTAMP) |
+| `pupils` | 242 | one row per `pupil_id` | `pupil_id` (STRING); `is_deleted` (BOOL). No year group or school here: year group comes from `assessment_sittings.year_group_at_sitting` |
+| `course_hierarchy` | ~10.6k | one row per `question_id` (to be verified: `atom_id` may fan it out) | `question_id`, `atom_id`, `subtopic_id`, `topic_id`, `subject_id`, `subject_name` (STRING) |
+
+Join keys: `responses.session_id` → `assessment_sittings.session_id`; `pupil_id` (responses and sittings) → `pupils`; `responses.question_id` → `course_hierarchy.question_id`. `pupil_id` and `session_type` are denormalised onto `responses` and can disagree with the sitting.
+
+- **Write down every ambiguity and data quality issue, and the decision taken**, in the README's Assumptions and Data quality sections.
 
 ## Model layers
 
