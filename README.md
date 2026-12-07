@@ -27,6 +27,12 @@ uv run dbt build
 
 _TODO: lineage diagram_
 
+### Models
+
+| Model | Layer | Grain | Materialisation | What it does |
+|---|---|---|---|---|
+| `int_responses_enriched` | intermediate | one row per `response_id` | incremental (`insert_overwrite`), partitioned daily on `answered_at`, clustered on `pupil_id`, `subject_id` | Left-joins every response to its sitting, course hierarchy and pupil. Enrichment only: it keeps repeat answers and responses with no sitting (`has_sitting = false`), and does not filter soft deletes. Those decisions are made in marts. The sitting's `session_type` replaces the responses' constant `MOCK_TEST`. |
+
 ## SATs scaling method
 
 ### Step 1: methodology (proposed)
@@ -164,11 +170,14 @@ All published by the Standards and Testing Agency on GOV.UK, Crown copyright, [O
 
 ## Point-in-time and idempotency
 
-_TODO_
+- **`int_responses_enriched` is re-runnable.** The incremental window is anchored to the table's own latest `answered_at`, not to `current_timestamp()`, so two runs over the same data rebuild the same partitions with the same rows. The window starts `responses_lookback_days` (dbt var, default 3) days before the latest loaded day, truncated to midnight. `insert_overwrite` replaces whole daily partitions, so a mid-day cutoff would silently drop the start of that day. Event timestamps (`answered_at`, sitting start and finish) are carried through untouched, so marts can rebuild any `as_of` date.
+- **What the lookback doesn't catch.** A response that arrives more than the lookback after its `answered_at`, or a change to a sitting, pupil or question's hierarchy, doesn't reach partitions older than the window until `dbt build --full-refresh -s int_responses_enriched` is run.
 
 ## Scaling to production volumes
 
-_TODO_
+- **`int_responses_enriched`** is partitioned by day on `answered_at`, so marts that filter on an answer-date range read only those partitions. It is clustered on `pupil_id`, `subject_id`, the keys the scoring marts group and filter by. Incremental runs read only the lookback window of responses. The three dimension tables are small (at most about 10k rows) and are read in full.
+- **Limitation: the source isn't partitioned.** `de_raw.responses` has no partitioning or clustering (checked with `bq show`), so even an incremental run scans the source in full. At production scale it should be partitioned on `answered_at`, and then the window filter would prune it too.
+- **For the scoring mart:** "latest answer per (`session_id`, `question_id`)" needs a session's full history, and sittings can run for up to 47 days (DQ #9). An incremental mart therefore needs a lookback at least as long as the longest sitting, or a rebuild of the sessions that were touched. `int_responses_enriched` keeps every attempt, so it doesn't constrain that choice.
 
 ## Data quality issues
 
@@ -235,6 +244,8 @@ Open questions from profiling, to be settled in the staging and marts work:
 _TODO_
 
 ## What I'd do next
+
+- **Keep `int_responses_enriched` in step with late data and dimension changes.** Schedule a periodic `--full-refresh`, or switch to a `merge` that also rebuilds responses whose sitting, pupil or question changed. Partition `de_raw.responses` on `answered_at` so that incremental runs stop scanning the whole source.
 
 - **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
 - **Latest-round score.** Add a score from each pupil's most recent assessment round (consecutive active days grouped together), as a sharper view of current attainment than a fixed 30-day window, which is mostly empty under termly assessment.
