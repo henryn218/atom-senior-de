@@ -29,7 +29,84 @@ _TODO: lineage diagram_
 
 ## SATs scaling method
 
-_TODO: method for mapping % correct onto the scaled score._
+### Step 1: methodology (proposed)
+
+> **Status: proposal.** This section sets out the method only. The models that build it come in a later PR. Decisions still open are marked **open**.
+
+**In short:** for each pupil and Atom subject, take the % of eligible questions answered correctly in the 365 days up to the `as_of` date. Map the subject to its proxy KS2 paper (see Assumptions). Turn the % into an equivalent raw mark on that paper (`round(% × max_raw_score)`), then look the mark up in the GOV.UK conversion table for one fixed reference year.
+
+The score is a **projection**: "if this pupil sat the current KS2 paper and performed as they do on Atom, this is the scaled score they would get". It is not a measured SATs result.
+
+#### 1. Eligible responses
+
+Starting from `responses`, a response counts towards the score only if:
+
+| Rule | Why |
+|---|---|
+| Deduplicated to one answer per (`session_id`, `question_id`): the latest `answered_at`, with `response_id` as tie-break (DQ #1) | A re-answered question should count once, not up to 5 times |
+| It belongs to a known sitting (DQ #2) | Orphan responses have no assessment type or year group |
+| The sitting is `summative_assessment` (not `survey` style) or `mock_session`. Entrance exams are excluded | These are attainment assessments. Surveys aren't marked, and entrance exams are pitched at a different (selective) standard. **Open:** confirm with Atom |
+| `year_group_at_sitting` is between 1 and 6 (DQ #6) | Outside the primary range, so not KS2 evidence |
+| The question's subject maps to a KS2 paper (Wellbeing and Screeners don't; DQ #13) | No meaningful correct/incorrect values |
+| `answered_at` ≤ `as_of`, and `answered_at` > `as_of` − 365 days | Point-in-time, plus recency (see 3) |
+
+No-attempts count as answered and incorrect. Unanswered questions in a sitting (DQ #11) are **not** counted: they have no `question_id`, so they can't be attributed to a subject. This refines the earlier proposal, which counted them as incorrect in complete sittings.
+
+Incomplete sittings still count, for the questions actually answered. Abandoning a test half-way says nothing about the questions not reached.
+
+#### 2. Subject → KS2 paper
+
+Use the proxy mapping under Assumptions, held in a small seed (`atom_subject_ks2_paper`): English → reading, Verbal Reasoning → GPS, Maths and Science → maths. **Open: Non-Verbal Reasoning.** Proposal: maths, because pattern, sequence and spatial reasoning are closer to the maths paper than to either English paper. Each output row carries `ks2_subject_code` and an `is_proxy_paper` flag, so Science-as-maths is never read as a like-for-like score.
+
+#### 3. % correct: pooled over a trailing 365-day window
+
+```
+pct_correct = n_correct / n_answered    -- over eligible responses in (as_of − 365 days, as_of]
+```
+
+- **Pooled, not averaged.** The % is computed over all questions in the window together, rather than as an average of per-sitting % or per-sitting scaled scores. A 5-question quiz then weighs less than a 40-question mock. Averaging scaled scores would also be wrong, because the conversion tables aren't linear.
+- **Trailing 365 days, not all time.** A SATs score should reflect current attainment, so a Year 6 pupil shouldn't be held back by their Year 3 answers. One year spans roughly a school year of assessments. The window length is a dbt var (`sats_score_window_days`, default 365), so it is explicit and can be tuned. **Open:** check the window against the real spread of sittings per pupil (aggregate profiling).
+- **Event time.** Each response counts at its own `answered_at`, not at the sitting's start or finish. Sittings can run for weeks (DQ #9), and `started_at` is sometimes null (DQ #7).
+
+#### 4. % → equivalent raw mark → scaled score
+
+```
+equivalent_raw_mark = round(pct_correct × max_raw_score)        -- max from ks2_scaled_score_tests
+scaled_score        = conversion[reference_year, ks2_subject_code, equivalent_raw_mark]
+```
+
+- **Use the GOV.UK table rather than a straight line.** The tables compress around 100 and stretch at the ends (see below). Looking up the equivalent raw mark keeps that shape.
+- **Round to the nearest whole mark** (BigQuery `round`, halves away from zero, which is deterministic). Interpolating between marks would add little: the coarsest paper, reading, has 50 marks, so each mark is 2 percentage points and moves the score by at most about 1–2 scaled points.
+- **One fixed reference year: 2026** (dbt var `ks2_reference_year`). The tables re-equate each year to hold the standard constant, so the latest one is the best statement of the current standard. A pupil's own SATs year often hasn't happened yet, so there is no table to match it to. Pinning the year keeps re-runs deterministic: adding a 2027 seed changes nothing until the var is bumped. Every row records `conversion_table_year`. *Alternative considered:* averaging the 2024–2026 scaled scores at each raw mark, to smooth out one paper's quirks. Rejected for now as less transparent. It would make a cheap sensitivity check.
+- **Edge cases:**
+  - Equivalent marks 0–2 have no scaled score in the table (working below the test standard). These are reported as **80**, the floor of the range the brief asks for, with `is_below_test_standard = true`, so the floor isn't mistaken for a measured 80.
+  - Top marks already cap at 120 in the tables.
+
+*Worked example (2026 tables):* 44 of 55 eligible maths questions correct is 80%, which is 0.80 × 110 = 88 marks, which converts to 108. 18 of 25 English questions correct is 72%, which is 36 of 50 reading marks, which converts to 108. A pupil who gets exactly half right scores 100 in reading and GPS but 99 in maths (55 of 110 marks; 100 needs 56).
+
+#### 5. Coverage and confidence
+
+"Every pupil, in every subject" includes pupils with no evidence (DQ #12). The output therefore has one row per pupil × scoreable subject, built from the pupil dimension crossed with the subject mapping rather than from the responses:
+
+| Situation | `scaled_score` | Flags |
+|---|---|---|
+| ≥ 20 eligible questions in the window | from the table | none |
+| 1–19 eligible questions | from the table | `is_low_evidence = true` |
+| No eligible questions in the window | null | `has_evidence = false` |
+
+The threshold of 20 is a judgement and is set by a dbt var. Below about 20 questions, one question moves the % by 5 points or more, which is several scaled points. `n_answered` and `n_correct` are output alongside the score, so consumers can apply their own threshold. A pupil with no evidence gets a null rather than an imputed score: inventing 100 for an inactive pupil would be worse than saying "unknown".
+
+#### 6. Assumptions this rests on
+
+1. **Atom assessments are pitched at the pupil's year group,** so % correct on age-appropriate content can stand in for % correct on the end-of-KS2 paper. A Year 4 pupil's score is therefore "on track for X", not "would score X on the Year 6 paper today". This is the largest assumption: if difficulty isn't age-matched, scores for younger pupils will be inflated.
+2. **Atom % correct is comparable to KS2 % of marks.** KS2 questions carry 1–3 marks, whereas Atom questions are right or wrong. Each Atom question is treated as one mark.
+3. **The proxy papers are adequate** for subjects that have no KS2 test (Science, VR, NVR).
+
+#### 7. How it fits the table design (for the build PR)
+
+- **Mart:** daily counts per pupil and subject: `n_answered` and `n_correct` per (`pupil_id`, `atom_subject`, `answered_date`). It is incremental, partitioned on `answered_date` and clustered on `pupil_id` and `subject`. It is reusable beyond SATs.
+- **Point-in-time:** the score for any `as_of` is a sum over the window in that mart, joined to the seeds. It is a pure function of (`as_of`, the responses up to `as_of`, the vars), so it can be recomputed exactly for any past date.
+- **App table:** materialises the score as of each day in a pupil-subject-date snapshot, or the latest score only. The choice is left to the build PR and depends on what the app needs.
 
 ### Reference data: KS2 conversion tables
 
