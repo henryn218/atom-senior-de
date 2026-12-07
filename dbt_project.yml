@@ -48,3 +48,18 @@ data_tests:
   atom_sats:
     # Keep failing rows in BigQuery only; never surface row-level data to the terminal.
     +store_failures: false
+
+vars:
+  # Incremental windows for daily-partitioned models (see README, "Point-in-time and idempotency").
+  responses_lookback_days: 3     # int_responses_enriched: days before the latest loaded day to reprocess
+  sitting_lookback_days: 60      # int_pupil_subject_daily and the score fact: covers the longest sitting (47 days, DQ #9)
+
+  # SATs scoring (README, "SATs scaling method").
+  # Trailing windows each pupil-subject is scored over; exactly one must be the default.
+  # A window of N days on score date D covers answers on D - N + 1 .. D.
+  sats_score_windows:
+    - {name: past_year, days: 365, is_default: true}
+    - {name: past_6_months, days: 182, is_default: false}
+    - {name: past_3_months, days: 91, is_default: false}
+  ks2_reference_year: 2026       # GOV.UK conversion table year used for every score
+  sats_low_evidence_threshold: 20  # fewer eligible answers than this in a window sets is_low_evidence

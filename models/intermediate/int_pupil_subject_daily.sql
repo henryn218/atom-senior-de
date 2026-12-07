@@ -40,6 +40,19 @@
     {%- set rewrite_end = none -%}
 {%- endif -%}
 
+{#- Days this run rewrites, and the wider range of responses it reads to rank them. -#}
+{%- set rewrite_filter -%}
+    answered_date >= {{ rewrite_start }}
+    {%- if rewrite_end %} and answered_date < {{ rewrite_end }}{% endif -%}
+{%- endset -%}
+{#- Filters on answered_at, upstream's partition column, so upstream partitions are pruned. -#}
+{%- set read_filter -%}
+    answered_at >= timestamp(date_sub({{ rewrite_start }}, interval {{ lookback_days }} day))
+    {%- if rewrite_end %}
+        and answered_at < timestamp(date_add({{ rewrite_end }}, interval {{ lookback_days }} day))
+    {%- endif -%}
+{%- endset -%}
+
 {{
     config(
         materialized='incremental',
@@ -78,13 +91,9 @@ responses as (
         not is_superseded
         and not coalesce(is_sitting_deleted, false)
         and not coalesce(is_pupil_deleted, false)
-    {% if is_incremental() %}
-        -- Filters on answered_at, upstream's partition column, so upstream partitions are pruned.
-        and answered_at >= timestamp(date_sub({{ rewrite_start }}, interval {{ lookback_days }} day))
-        {% if rewrite_end %}
-            and answered_at < timestamp(date_add({{ rewrite_end }}, interval {{ lookback_days }} day))
+        {% if is_incremental() %}
+            and {{ read_filter }}
         {% endif %}
-    {% endif %}
 
 ),
 
@@ -106,11 +115,7 @@ rewrite_days as (
     select *
     from ranked
     {% if is_incremental() %}
-        where
-            answered_date >= {{ rewrite_start }}
-            {% if rewrite_end %}
-                and answered_date < {{ rewrite_end }}
-            {% endif %}
+        where {{ rewrite_filter }}
     {% endif %}
 
 ),
