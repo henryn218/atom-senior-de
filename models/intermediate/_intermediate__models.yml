@@ -164,6 +164,86 @@ models:
               arguments:
                 values: ["corrected", "removed_from_source"]
 
+  - name: int_pupil_subject_daily
+    description: >
+      Daily answer counts per pupil and subject, from the **believed** responses in
+      `int_responses_enriched` only: the current version of each response
+      (`not is_superseded`) whose sitting and pupil are not soft-deleted. Responses with no
+      sitting (`has_sitting = false`) have null sitting flags and are kept.
+
+
+      **Grain.** One row per pupil × subject × `answered_date` × sitting context
+      (`has_sitting`, `session_type`, `sitting_style`, `year_group_at_sitting`). The context
+      columns let marts apply scoring eligibility rules (known sitting, assessment type,
+      year group 1–6) without going back to response level. Sum over them for one row per
+      pupil × subject × day.
+
+
+      **Counts, not scores.** Every believed response is counted: repeat answers to the same
+      question in a sitting (DQ #1) are not deduplicated, and no eligibility rule is applied.
+      Deduplication needs a sitting's full history (up to 47 days, DQ #9), so it belongs in a
+      later model with a longer lookback.
+
+
+      **Incremental.** `insert_overwrite` on daily `answered_date` partitions, clustered on
+      `pupil_id`, `subject_id`. Each run recomputes whole days from `responses_lookback_days`
+      (var, default 3) days before the latest day already loaded, which is the same window
+      upstream rewrites, so reruns are idempotent. Backfill with the same vars as upstream:
+      `dbt build -s int_responses_enriched+ --vars '{backfill_start_date: ..., backfill_end_date: ...}'`.
+      Holds no history of its own, so `--full-refresh` is safe.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "n_answered > 0 and n_attempted <= n_answered and n_correct <= n_attempted"
+    columns:
+      - name: pupil_subject_daily_id
+        description: >
+          Primary key: surrogate key of `pupil_id`, `subject_id`, `answered_date`,
+          `has_sitting`, `session_type`, `sitting_style` and `year_group_at_sitting`.
+        data_tests:
+          - unique
+          - not_null
+      - name: pupil_id
+        description: The pupil who answered (as recorded on the response). Cluster key.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__pupils')
+                field: pupil_id
+      - name: subject_id
+        description: Subject of the questions, from the course hierarchy. Cluster key.
+        data_tests:
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name (1:1 with `subject_id`).
+      - name: answered_date
+        description: UTC day the answers were submitted (`date(answered_at)`). Partition column (daily).
+        data_tests:
+          - not_null
+      - name: has_sitting
+        description: True if the responses belong to a known sitting. When false, the other sitting columns are null.
+        data_tests:
+          - not_null
+      - name: session_type
+        description: Kind of session (`summative_assessment`, `entrance_exam`, `mock_session`). Null without a sitting.
+      - name: sitting_style
+        description: How the sitting's questions were served (`fixed_question`, `survey`, `non_adaptive`, `adaptive`). Null without a sitting.
+      - name: year_group_at_sitting
+        description: The pupil's school year group at the sitting. Includes out-of-range values (DQ #4). Null without a sitting.
+      - name: n_answered
+        description: Believed responses, including no-attempts and repeat answers. The scoring denominator.
+        data_tests:
+          - not_null
+      - name: n_attempted
+        description: Believed responses the pupil attempted (`not is_no_attempt`).
+        data_tests:
+          - not_null
+      - name: n_correct
+        description: Believed responses answered correctly (`is_correct`).
+        data_tests:
+          - not_null
+
 unit_tests:
   # Synthetic rows only. Backfill vars fix the window so the tests don't depend on max(answered_at).
   - name: test_int_responses_enriched_correction_supersedes_old_version
@@ -228,3 +308,32 @@ unit_tests:
       rows:
         - {response_version_id: v1, is_superseded: true, superseded_reason: corrected}
         - {response_version_id: v2, is_superseded: true, superseded_reason: removed_from_source}
+
+  - name: test_int_pupil_subject_daily_counts_believed_responses_only
+    description: >
+      Superseded versions, responses in a deleted sitting and responses of a deleted pupil are
+      not counted. A no-attempt counts as answered but not attempted. A response with no sitting
+      (null sitting flags) is kept, in its own context row.
+    model: int_pupil_subject_daily
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_responses_enriched')
+        rows:
+          # Counted: current, correct
+          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          # Counted: current no-attempt
+          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:01:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: true, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          # Not counted: superseded version
+          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: false, is_superseded: true, is_sitting_deleted: false, is_pupil_deleted: false}
+          # Not counted: deleted sitting
+          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:02:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: true, is_pupil_deleted: false}
+          # Not counted: deleted pupil
+          - {pupil_id: p2, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: true}
+          # Counted: no sitting, null sitting flags
+          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 11:00:00", has_sitting: false, is_correct: false, is_no_attempt: false, is_superseded: false, is_sitting_deleted: null, is_pupil_deleted: false}
+    expect:
+      rows:
+        - {pupil_id: p1, subject_id: maths, has_sitting: true, n_answered: 2, n_attempted: 1, n_correct: 1}
+        - {pupil_id: p1, subject_id: maths, has_sitting: false, n_answered: 1, n_attempted: 1, n_correct: 0}

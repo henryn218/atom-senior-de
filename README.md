@@ -32,6 +32,7 @@ _TODO: lineage diagram_
 | Model | Layer | Grain | Materialisation | What it does |
 |---|---|---|---|---|
 | `int_responses_enriched` | intermediate | one row per **version** of a response (`response_version_id`); `not is_superseded` gives one row per `response_id` | incremental (`insert_overwrite`), partitioned daily on `answered_at`, clustered on `pupil_id`, `subject_id` | Left-joins every response to its sitting, course hierarchy and pupil. Keeps an audit trail: a corrected response is soft-deleted (`is_superseded`) and a new version is inserted, never overwritten (see "Audit trail" below). Enrichment only: it keeps repeat answers and responses with no sitting (`has_sitting = false`), and does not filter soft deletes. Those decisions are made in marts. The sitting's `session_type` replaces the responses' constant `MOCK_TEST`. |
+| `int_pupil_subject_daily` | intermediate | one row per pupil × subject × `answered_date` × sitting context (`has_sitting`, `session_type`, `sitting_style`, `year_group_at_sitting`) | incremental (`insert_overwrite`), partitioned daily on `answered_date`, clustered on `pupil_id`, `subject_id` | Daily `n_answered`, `n_attempted` (excludes no-attempts) and `n_correct` from the **believed** responses only: current versions (`not is_superseded`) whose sitting and pupil aren't soft-deleted. The sitting context is kept in the grain so marts can apply eligibility rules. Not deduplicated and not filtered for eligibility: those are mart decisions. Same lookback and backfill vars as upstream; holds no history, so `--full-refresh` is safe. |
 
 ## SATs scaling method
 
@@ -138,6 +139,7 @@ The threshold of 20 is a judgement and is set by a dbt var. Below about 20 quest
 #### 7. How it fits the table design (for the build PR)
 
 - **Mart:** daily counts per pupil and subject: `n_answered` and `n_correct` per (`pupil_id`, `atom_subject`, `answered_date`). It is incremental, partitioned on `answered_date` and clustered on `pupil_id` and `subject`. It is reusable beyond SATs.
+  - *Built so far:* `int_pupil_subject_daily` holds daily counts over all believed responses, with the sitting context (`has_sitting`, `session_type`, `sitting_style`, `year_group_at_sitting`) in the grain so the eligibility rules in 1 can still be applied. Deduplicating repeat answers (DQ #1) needs a lookback of at least the longest sitting (47 days, DQ #9), so it is left to the scoring mart.
 - **Point-in-time:** the score for any `as_of` and window is a sum over that window in the mart, joined to the seeds. It is a pure function of (`as_of`, the responses up to `as_of`, the vars), so it can be recomputed exactly for any past date.
 - **App table:** materialises the score as of each day in a pupil-subject-date snapshot, or the latest score only. The choice is left to the build PR and depends on what the app needs.
 
@@ -208,6 +210,8 @@ This gives the table **two time axes**. `answered_at` is event time: when the pu
 - **Event time is preserved.** `answered_at` and the sitting start and finish are carried through untouched, so marts can rebuild any `as_of` date.
 - **Changes outside the window wait for a backfill.** Staging changes to days older than the window aren't picked up by a normal run. That covers late responses, corrected history, and changes to sittings, pupils or the hierarchy. Run a backfill (below) for those days.
 - **Full refresh is blocked.** A `--full-refresh` would rebuild from staging and discard every superseded version, so the model sets `full_refresh: false` and dbt ignores the flag. To rebuild deliberately, accepting the loss of history (for example after a schema change, since `on_schema_change` is `fail`), pass both: `dbt build -s int_responses_enriched --full-refresh --vars '{allow_audit_full_refresh: true}'`.
+- **`int_pupil_subject_daily`** recomputes whole days over the same window (the same `responses_lookback_days`, anchored to its own latest `answered_date`) and backfills with the same vars, so `dbt build -s int_responses_enriched+` keeps the two in step. Verified: a rerun and a full-range backfill both left it at 1,596 rows, with the reconciliation test (daily totals = believed responses) passing.
+- **Known limitation (daily counts):** `insert_overwrite` replaces only the days that have output rows. If every believed response on a day were later superseded or soft-deleted, that day would keep its old counts. Across all pupils that is very unlikely. The fix is static `partitions` (the window's full day list), so empty days are cleared too.
 - **Known risk:** a response with a far-future `answered_at`, such as a clock error, would move the window anchor (`max(answered_at)`) forward. Later runs would then stop reprocessing recent days. See "What I'd do next".
 
 ### Backfilling corrected history
@@ -301,6 +305,7 @@ _TODO_
 - **Guard the incremental window anchor.** Add a warn-level test that `answered_at` is not in the future (tests may use the current time, business logic may not). Or cap the anchor at the latest plausible day, so one bad timestamp can't freeze the window.
 - **Keep `int_responses_enriched` in step with late data and dimension changes.** Schedule a periodic backfill over a wider range (for example the past 60 days, which covers the longest sitting), or reprocess the responses whose sitting, pupil or question changed. Partition `de_raw.responses` on `answered_at` so that incremental runs stop scanning the whole source.
 - **Source ingestion timestamps.** `ingested_at` is the dbt run time, because `de_raw` has no load timestamp. If the raw tables carried one (for example from the loader), use it instead, so that system time reflects when Atom received the correction rather than when dbt next ran.
+- **Clear emptied days in `int_pupil_subject_daily`.** Pass the window's day list as static `partitions` to `insert_overwrite`, so a day whose believed responses all disappear is emptied rather than keeping stale counts.
 - **Expose the audit trail to the app.** Add a mart and app table of corrected marks (superseded `corrected` versions alongside the current value), so that the app can flag or explain a score that changed.
 
 - **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
