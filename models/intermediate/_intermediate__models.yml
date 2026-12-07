@@ -179,22 +179,26 @@ models:
       pupil × subject × day.
 
 
-      **Counts, not scores.** Every believed response is counted: repeat answers to the same
-      question in a sitting (DQ #1) are not deduplicated, and no eligibility rule is applied.
-      Deduplication needs a sitting's full history (up to 47 days, DQ #9), so it belongs in a
-      later model with a longer lookback.
+      **Deduplicated counts, not scores.** A question answered more than once in a sitting
+      (DQ #1) counts once, at its latest answer (latest `answered_at`, `response_id` as
+      tie-break). `n_answered`, `n_attempted` and `n_correct` count latest answers only;
+      `n_responses` counts every believed response, repeats included. A day whose answers were
+      all re-answered later keeps a row with `n_answered = 0`. No eligibility rule is applied.
 
 
       **Incremental.** `insert_overwrite` on daily `answered_date` partitions, clustered on
-      `pupil_id`, `subject_id`. Each run recomputes whole days from `responses_lookback_days`
-      (var, default 3) days before the latest day already loaded, which is the same window
-      upstream rewrites, so reruns are idempotent. Backfill with the same vars as upstream:
-      `dbt build -s int_responses_enriched+ --vars '{backfill_start_date: ..., backfill_end_date: ...}'`.
+      `pupil_id`, `subject_id`. A new answer can demote an answer given up to a sitting's
+      length earlier (max 47 days, DQ #9), so each run rewrites `sitting_lookback_days` (var,
+      default 60) days before the latest day already loaded, reading responses from a further
+      `sitting_lookback_days` back so each sitting is ranked on its full history. Reruns are
+      idempotent. A backfill (same vars as upstream:
+      `dbt build -s int_responses_enriched+ --vars '{backfill_start_date: ..., backfill_end_date: ...}'`)
+      rewrites the range widened by `sitting_lookback_days` on each side.
       Holds no history of its own, so `--full-refresh` is safe.
     data_tests:
       - dbt_utils.expression_is_true:
           arguments:
-            expression: "n_answered > 0 and n_attempted <= n_answered and n_correct <= n_attempted"
+            expression: "n_responses > 0 and n_answered <= n_responses and n_attempted <= n_answered and n_correct <= n_attempted"
     columns:
       - name: pupil_subject_daily_id
         description: >
@@ -231,16 +235,22 @@ models:
         description: How the sitting's questions were served (`fixed_question`, `survey`, `non_adaptive`, `adaptive`). Null without a sitting.
       - name: year_group_at_sitting
         description: The pupil's school year group at the sitting. Includes out-of-range values (DQ #4). Null without a sitting.
+      - name: n_responses
+        description: Every believed response, including no-attempts and repeat answers to the same question in a sitting.
+        data_tests:
+          - not_null
       - name: n_answered
-        description: Believed responses, including no-attempts and repeat answers. The scoring denominator.
+        description: >
+          Questions whose latest answer in the sitting fell on this day, including no-attempts.
+          Repeat answers are counted once, on the day of the latest. The scoring denominator.
         data_tests:
           - not_null
       - name: n_attempted
-        description: Believed responses the pupil attempted (`not is_no_attempt`).
+        description: Latest answers the pupil attempted (`not is_no_attempt`).
         data_tests:
           - not_null
       - name: n_correct
-        description: Believed responses answered correctly (`is_correct`).
+        description: Latest answers that were correct (`is_correct`).
         data_tests:
           - not_null
 
@@ -322,18 +332,41 @@ unit_tests:
       - input: ref('int_responses_enriched')
         rows:
           # Counted: current, correct
-          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          - {response_id: r1, session_id: s1, question_id: q1, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
           # Counted: current no-attempt
-          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:01:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: true, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
-          # Not counted: superseded version
-          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: false, is_superseded: true, is_sitting_deleted: false, is_pupil_deleted: false}
+          - {response_id: r2, session_id: s1, question_id: q2, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:01:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: true, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          # Not counted: superseded version of r1 (filtered before ranking, so it can't displace r1)
+          - {response_id: r1, session_id: s1, question_id: q1, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: false, is_no_attempt: false, is_superseded: true, is_sitting_deleted: false, is_pupil_deleted: false}
           # Not counted: deleted sitting
-          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:02:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: true, is_pupil_deleted: false}
+          - {response_id: r3, session_id: s2, question_id: q3, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:02:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: true, is_pupil_deleted: false}
           # Not counted: deleted pupil
-          - {pupil_id: p2, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: true}
+          - {response_id: r4, session_id: s3, question_id: q1, pupil_id: p2, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: adaptive, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: true}
           # Counted: no sitting, null sitting flags
-          - {pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 11:00:00", has_sitting: false, is_correct: false, is_no_attempt: false, is_superseded: false, is_sitting_deleted: null, is_pupil_deleted: false}
+          - {response_id: r5, session_id: s4, question_id: q1, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 11:00:00", has_sitting: false, is_correct: false, is_no_attempt: false, is_superseded: false, is_sitting_deleted: null, is_pupil_deleted: false}
     expect:
       rows:
-        - {pupil_id: p1, subject_id: maths, has_sitting: true, n_answered: 2, n_attempted: 1, n_correct: 1}
-        - {pupil_id: p1, subject_id: maths, has_sitting: false, n_answered: 1, n_attempted: 1, n_correct: 0}
+        - {pupil_id: p1, subject_id: maths, has_sitting: true, n_responses: 2, n_answered: 2, n_attempted: 1, n_correct: 1}
+        - {pupil_id: p1, subject_id: maths, has_sitting: false, n_responses: 1, n_answered: 1, n_attempted: 1, n_correct: 0}
+
+  - name: test_int_pupil_subject_daily_counts_latest_answer_only
+    description: >
+      A question answered twice in one sitting, on different days, counts once, on the day of
+      the later answer. The earlier day keeps its response in `n_responses` but has
+      `n_answered = 0`. On the same timestamp, the higher `response_id` wins.
+    model: int_pupil_subject_daily
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_responses_enriched')
+        rows:
+          # q1: first answer (incorrect) on day 1, re-answered (correct) on day 2
+          - {response_id: r1, session_id: s1, question_id: q1, pupil_id: p1, subject_id: maths, answered_date: "2026-03-05", answered_at: "2026-03-05 10:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, is_correct: false, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          - {response_id: r2, session_id: s1, question_id: q1, pupil_id: p1, subject_id: maths, answered_date: "2026-03-06", answered_at: "2026-03-06 09:00:00", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          # q2: two answers with the same timestamp on day 2; r4 (higher id, correct) wins
+          - {response_id: r3, session_id: s1, question_id: q2, pupil_id: p1, subject_id: maths, answered_date: "2026-03-06", answered_at: "2026-03-06 09:05:00", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, is_correct: false, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+          - {response_id: r4, session_id: s1, question_id: q2, pupil_id: p1, subject_id: maths, answered_date: "2026-03-06", answered_at: "2026-03-06 09:05:00", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, is_correct: true, is_no_attempt: false, is_superseded: false, is_sitting_deleted: false, is_pupil_deleted: false}
+    expect:
+      rows:
+        - {answered_date: "2026-03-05", n_responses: 1, n_answered: 0, n_attempted: 0, n_correct: 0}
+        - {answered_date: "2026-03-06", n_responses: 3, n_answered: 2, n_attempted: 2, n_correct: 2}

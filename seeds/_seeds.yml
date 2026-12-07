@@ -84,3 +84,41 @@ seeds:
       - name: source_url
         description: GOV.UK page holding the published conversion table.
         data_tests: [not_null]
+
+  - name: atom_subject_ks2_paper
+    description: >
+      Maps each Atom subject to the KS2 test whose GOV.UK conversion table scales it
+      (README, "Subject → KS2 SATs paper mapping"). Only Maths has its own KS2 test; English
+      (→ reading), Verbal Reasoning (→ GPS), Science and Non-Verbal Reasoning (→ maths) are
+      proxies. Wellbeing and Screeners have no meaningful correct/incorrect values and are not
+      scored (null `ks2_subject_code`). Keyed on `subject_name`, which is 1:1 with `subject_id`
+      in the course hierarchy. Hand-maintained judgement, not GOV.UK data.
+    config:
+      column_types:
+        subject_name: string
+        ks2_subject_code: string
+        is_proxy_paper: bool
+    columns:
+      - name: subject_name
+        description: Atom subject name, exactly as in `course_hierarchy.subject_name`.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_de_raw__course_hierarchy')
+                field: subject_name
+      - name: ks2_subject_code
+        description: "KS2 test used for scaling (`gps`, `reading` or `maths`). Null: the subject is not scored."
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [gps, reading, maths]
+      - name: is_proxy_paper
+        description: >
+          True when the KS2 test is a stand-in for a subject without its own scaled-score test,
+          so the score is not like-for-like. Null when the subject is not scored.
+        data_tests:
+          - not_null:
+              config:
+                where: "ks2_subject_code is not null"
