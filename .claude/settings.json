@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "DO_NOT_TRACK": "1",
+    "DBT_PROFILES_DIR": ".",
+    "DBT_BQ_PROJECT": "atom-analytics-candidates",
+    "CLOUDSDK_CORE_PROJECT": "atom-analytics-candidates"
+  },
+  "permissions": {
+    "deny": [
+      "Bash(bq head:*)",
+      "Bash(bq extract:*)",
+      "Bash(bq cp:*)",
+      "Bash(dbt show:*)",
+      "Bash(uv run dbt show:*)",
+      "Bash(.venv/bin/dbt show:*)",
+      "mcp__dbt__show",
+      "mcp__dbt__execute_sql",
+      "mcp__dbt__text_to_sql",
+      "mcp__dbt__query_metrics",
+      "mcp__dbt__get_dimension_values",
+      "mcp__plugin_bigquery-data-analytics_bigquery__execute_sql",
+      "mcp__plugin_bigquery-data-analytics_bigquery__execute_sql_readonly",
+      "mcp__plugin_bigquery-data-analytics_bigquery__forecast",
+      "mcp__plugin_bigquery-data-analytics_bigquery__ask_data_insights",
+      "mcp__plugin_bigquery-data-analytics_bigquery__analyze_contribution",
+      "mcp__plugin_dak_dak-bigquery__execute_sql",
+      "mcp__plugin_dak_dak-bigquery__execute_sql_readonly",
+      "mcp__plugin_dak_dak-bigquery__forecast",
+      "mcp__plugin_dak_dak-bigquery__ask_data_insights",
+      "mcp__plugin_dak_dak-bigquery__analyze_contribution",
+      "mcp__plugin_dak_dak-notebook",
+      "mcp__plugin_dak_dak-viz",
+      "mcp__plugin_dak_dak-alloydb",
+      "mcp__plugin_dak_dak-spark",
+      "mcp__plugin_dak_dak-bigtable-data",
+      "mcp__plugin_dak_dak-bigtable",
+      "mcp__plugin_dak_dak-cloudsql",
+      "mcp__plugin_dak_dak-gcs",
+      "mcp__plugin_dak_dak-spanner",
+      "Read(**/*.parquet)",
+      "Read(**/*.jsonl)",
+      "Read(**/*.avro)",
+      "Read(target/**/*.csv)",
+      "Read(exports/**)",
+      "Bash(gh pr merge:*)"
+    ],
+    "ask": [
+      "Bash(bq query:*)",
+      "Bash(uv run dbt run-operation:*)",
+      "Bash(dbt run-operation:*)"
+    ],
+    "allow": [
+      "Bash(bq ls:*)",
+      "Bash(bq show:*)",
+      "Bash(bq query --dry_run:*)",
+      "Bash(uv run dbt parse:*)",
+      "Bash(uv run dbt compile:*)",
+      "Bash(uv run dbt build:*)",
+      "Bash(uv run dbt run:*)",
+      "Bash(uv run dbt test:*)",
+      "Bash(uv run dbt seed:*)",
+      "Bash(uv run dbt deps:*)",
+      "Bash(uv run dbt debug:*)",
+      "Bash(uv run dbt ls:*)",
+      "Bash(uv run dbt list:*)",
+      "Bash(uv run dbt docs generate:*)",
+      "Bash(uv run dbt clean:*)",
+      "Bash(uv run dbt --version)",
+      "Bash(uv run sqlfluff:*)",
+      "Bash(uv sync:*)",
+      "mcp__dbt__parse",
+      "mcp__dbt__compile",
+      "mcp__dbt__list",
+      "mcp__dbt__build",
+      "mcp__dbt__run",
+      "mcp__dbt__test",
+      "mcp__dbt__get_lineage_dev",
+      "mcp__dbt__get_node_details_dev",
+      "mcp__plugin_bigquery-data-analytics_bigquery__list_dataset_ids",
+      "mcp__plugin_bigquery-data-analytics_bigquery__get_dataset_info",
+      "mcp__plugin_bigquery-data-analytics_bigquery__list_table_ids",
+      "mcp__plugin_bigquery-data-analytics_bigquery__get_table_info",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git branch:*)",
+      "Bash(git worktree list:*)",
+      "Bash(git worktree add:*)",
+      "Bash(git fetch:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh pr list:*)",
+      "Bash(gh pr checks:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/hooks/block_row_level_data.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/hooks/protect_main.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "enabledPlugins": {
+    "bigquery-data-analytics@claude-plugins-official": true,
+    "data-agent-kit@claude-plugins-official": true,
+    "dbt@dbt-agent-marketplace": true
+  },
+  "extraKnownMarketplaces": {
+    "dbt-agent-marketplace": {
+      "source": {
+        "source": "github",
+        "repo": "dbt-labs/dbt-agent-skills"
+      }
+    }
+  },
+  "enableAllProjectMcpServers": false,
+  "enabledMcpjsonServers": [
+    "dbt"
+  ]
+}

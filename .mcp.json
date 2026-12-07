@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "dbt": {
+      "command": "uvx",
+      "args": ["dbt-mcp"],
+      "env": {
+        "DBT_PROJECT_DIR": "${PWD}",
+        "DBT_PATH": "${PWD}/.venv/bin/dbt",
+        "DBT_PROFILES_DIR": "${PWD}",
+        "DBT_BQ_PROJECT": "${DBT_BQ_PROJECT:-atom-analytics-candidates}",
+        "DBT_BQ_DATASET": "${DBT_BQ_DATASET:-henry_naish}",
+        "DBT_BQ_LOCATION": "${DBT_BQ_LOCATION:-europe-west2}",
+        "DISABLE_REMOTE": "true",
+        "DISABLE_SEMANTIC_LAYER": "true",
+        "DISABLE_ADMIN_API": "true",
+        "DISABLE_DISCOVERY": "true",
+        "DISABLE_SQL": "true",
+        "DISABLE_TOOLS": "show,execute_sql,text_to_sql,query_metrics,get_dimension_values",
+        "DO_NOT_TRACK": "1"
+      }
+    }
+  }
+}
