@@ -1,0 +1,50 @@
+name: atom_sats
+version: "0.1.0"
+config-version: 2
+profile: atom_sats
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets: ["target", "dbt_packages"]
+
+flags:
+  require_explicit_package_overrides_for_builtin_materializations: true
+
+models:
+  atom_sats:
+    +persist_docs:
+      relation: true
+      columns: true
+
+    # 1:1 with source tables: rename, cast, light cleaning. No joins.
+    staging:
+      +materialized: view
+
+    # Reusable building blocks between staging and marts.
+    intermediate:
+      +materialized: view
+
+    # Wider analytics marts (fct_/dim_), reusable for questions beyond SATs.
+    marts:
+      +materialized: table
+
+    # App-ready outputs for migration into the production application DB.
+    # Built only from marts; flat, explicitly typed, stable keys, enforced contracts.
+    app:
+      +materialized: table
+      +contract:
+        enforced: true
+
+seeds:
+  atom_sats:
+    +quote_columns: false
+
+data_tests:
+  atom_sats:
+    # Keep failing rows in BigQuery only; never surface row-level data to the terminal.
+    +store_failures: false

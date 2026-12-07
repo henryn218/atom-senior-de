@@ -1,0 +1,18 @@
+# Credentials come from gcloud Application Default Credentials (no secrets in repo).
+#   gcloud auth application-default login
+# Project/dataset come from environment variables (see .env.example).
+atom_sats:
+  target: dev
+  outputs:
+    dev:
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('DBT_BQ_PROJECT', 'atom-analytics-candidates') }}"
+      dataset: "{{ env_var('DBT_BQ_DATASET') }}"
+      location: "{{ env_var('DBT_BQ_LOCATION', 'europe-west2') }}"
+      threads: 4
+      priority: interactive
+      job_execution_timeout_seconds: 600
+      job_retries: 1
+      # Guard against accidental full scans while developing (10 GB).
+      maximum_bytes_billed: 10000000000
