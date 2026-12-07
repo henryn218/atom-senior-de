@@ -18,3 +18,5 @@ logs/
 /exports/
 
 .DS_Store
+
+claude-logs/
