@@ -1,0 +1,6 @@
+# Profiling analyses use a long-format "one check per union-all arm" layout so that the output
+# stays a small table of aggregates. BigQuery names columns from the first arm only, so aliases
+# on later arms (AL03) and one-line select targets (LT09/LT02) are deliberately relaxed here.
+# Models keep the full project rules.
+[sqlfluff]
+exclude_rules = ST06, AL03, LT09, LT02
