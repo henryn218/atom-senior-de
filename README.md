@@ -29,7 +29,111 @@ _TODO: lineage diagram_
 
 ## SATs scaling method
 
-_TODO: method for mapping % correct onto the scaled score._
+### Step 1: methodology (proposed)
+
+> **Status: proposal.** This section sets out the method only. The models that build it come in a later PR. Decisions still open are marked **open**.
+
+**In short:** for each pupil and Atom subject, take the % of eligible questions answered correctly in each trailing window up to the `as_of` date: past year (the default), past 6 months and past 3 months. Map the subject to its proxy KS2 paper (see Assumptions). Turn the % into an equivalent raw mark on that paper (`round(% × max_raw_score)`), then look the mark up in the GOV.UK conversion table for one fixed reference year.
+
+The score is a **projection**: "if this pupil sat the current KS2 paper and performed as they do on Atom, this is the scaled score they would get". It is not a measured SATs result.
+
+#### 1. Eligible responses
+
+Starting from `responses`, a response counts towards the score only if:
+
+| Rule | Why |
+|---|---|
+| Deduplicated to one answer per (`session_id`, `question_id`): the latest `answered_at`, with `response_id` as tie-break (DQ #1) | A re-answered question should count once, not up to 5 times |
+| It belongs to a known sitting (DQ #2) | Orphan responses have no assessment type or year group |
+| The sitting is `summative_assessment` (not `survey` style), `mock_session` or `entrance_exam` | These are all marked attainment tests in the scored subjects. Surveys aren't marked. Entrance exams are included (decided): see Assumptions for the trade-off |
+| `year_group_at_sitting` is between 1 and 6 (DQ #6) | Outside the primary range, so not KS2 evidence |
+| The question's subject maps to a KS2 paper (Wellbeing and Screeners don't; DQ #13) | No meaningful correct/incorrect values |
+| `answered_at` ≤ `as_of`, and `answered_at` > `as_of` − `window_days` | Point-in-time, plus recency (see 3) |
+
+No-attempts count as answered and incorrect. Unanswered questions in a sitting (DQ #11) are **not** counted: they have no `question_id`, so they can't be attributed to a subject. This refines the earlier proposal, which counted them as incorrect in complete sittings.
+
+Incomplete sittings still count, for the questions actually answered. Abandoning a test half-way says nothing about the questions not reached.
+
+#### 2. Subject → KS2 paper
+
+Use the proxy mapping under Assumptions, held in a small seed (`atom_subject_ks2_paper`): English → reading, Verbal Reasoning → GPS, and Maths, Science and Non-Verbal Reasoning → maths. Each output row carries `ks2_subject_code` and an `is_proxy_paper` flag, so Science-as-maths is never read as a like-for-like score.
+
+#### 3. % correct: pooled over trailing windows (past 3 months, 6 months, year)
+
+```
+pct_correct = n_correct / n_answered    -- over eligible responses in (as_of − window_days, as_of]
+```
+
+Each pupil-subject gets **one score per window**, held in a `score_window` column:
+
+| `score_window` | `window_days` | `is_default_window` |
+|---|---|---|
+| `past_year` | 365 | true |
+| `past_6_months` | 182 | false |
+| `past_3_months` | 91 | false |
+
+- **Pooled, not averaged.** The % is computed over all questions in the window together, rather than as an average of per-sitting % or per-sitting scaled scores. A 5-question quiz then weighs less than a 40-question mock. Averaging scaled scores would also be wrong, because the conversion tables aren't linear.
+- **Several windows rather than all time or a single window.** A SATs score should reflect current attainment, so a Year 6 pupil shouldn't be held back by their Year 3 answers. Different users want different trade-offs between recency and coverage, though. All windows are sums over the same daily counts (see 7), so each extra window costs one more row per pupil-subject, not a new pipeline. The window list is a dbt var (`sats_score_windows`).
+- **`past_year` is the default** (`is_default_window = true`): the headline score when only one is shown. It is the only window that scored every active pupil-subject in every month of the data, and it pools about three assessment rounds, so one bad day moves it least.
+- **Event time.** Each response counts at its own `answered_at`, not at the sitting's start or finish. Sittings can run for weeks (DQ #9), and `started_at` is sometimes null (DQ #7).
+
+**Why these windows: evidence from `profile_08_score_window_coverage`** (aggregate-only, run 2026-12-07). The data runs from 2025-11-10 to 2026-09-16, about 10 months. Pupils are assessed in **termly rounds**:
+
+- Half of the gaps between a pupil-subject's active days are 1–2 days (the same round spread over consecutive days).
+- Most of the rest are 80–96 days: the next term's round. The longest decile is up to 158 days, across the summer.
+
+At month-end `as_of` dates, this is the share of pupil-subjects active in the past year that each window can score:
+
+| Window | Coverage across months | Comment |
+|---|---|---|
+| 30 days | 0–84%; **0%** in Dec, Apr and Aug; usually under 20% | Mostly empty between rounds, so **dropped** |
+| 91 days | 10–100%; falls to 10–16% in Aug–Sep | A round is about 91 days apart, so the score blinks off just before the next round and over the summer |
+| 182 days | 79–100% | Always spans at least one round, except just after the summer |
+| 365 days | **100%** every month | Spans every round; currently equal to all-time, as the data covers under a year |
+
+When a window has any evidence, it almost always has 20 or more questions: a median of about 55 per round, per subject. So the low-evidence flag (see 5) rarely fires. The real limit is whether the window holds a round at all.
+
+**30 days was considered and dropped.** With termly assessments, a 30-day score is null for most pupils in most months, and when it isn't, it equals the latest round. If a "latest round" view is wanted, it is better modelled explicitly, as the score from the pupil's most recent assessment round (see What I'd do next). It can also be re-added by appending 30 to `sats_score_windows`.
+
+#### 4. % → equivalent raw mark → scaled score
+
+```
+equivalent_raw_mark = round(pct_correct × max_raw_score)        -- max from ks2_scaled_score_tests
+scaled_score        = conversion[reference_year, ks2_subject_code, equivalent_raw_mark]
+```
+
+- **Use the GOV.UK table rather than a straight line.** The tables compress around 100 and stretch at the ends (see below). Looking up the equivalent raw mark keeps that shape.
+- **Round to the nearest whole mark** (BigQuery `round`, halves away from zero, which is deterministic). Interpolating between marks would add little: the coarsest paper, reading, has 50 marks, so each mark is 2 percentage points and moves the score by at most about 1–2 scaled points.
+- **One fixed reference year: 2026** (dbt var `ks2_reference_year`). The tables re-equate each year to hold the standard constant, so the latest one is the best statement of the current standard. A pupil's own SATs year often hasn't happened yet, so there is no table to match it to. Pinning the year keeps re-runs deterministic: adding a 2027 seed changes nothing until the var is bumped. Every row records `conversion_table_year`. *Alternative considered:* averaging the 2024–2026 scaled scores at each raw mark, to smooth out one paper's quirks. Rejected for now as less transparent. It would make a cheap sensitivity check.
+- **Edge cases:**
+  - Equivalent marks 0–2 have no scaled score in the table (working below the test standard). These are reported as **80**, the floor of the range the brief asks for, with `is_below_test_standard = true`, so the floor isn't mistaken for a measured 80.
+  - Top marks already cap at 120 in the tables.
+
+*Worked example (2026 tables):* 44 of 55 eligible maths questions correct is 80%, which is 0.80 × 110 = 88 marks, which converts to 108. 18 of 25 English questions correct is 72%, which is 36 of 50 reading marks, which converts to 108. A pupil who gets exactly half right scores 100 in reading and GPS but 99 in maths (55 of 110 marks; 100 needs 56).
+
+#### 5. Coverage and confidence
+
+"Every pupil, in every subject" includes pupils with no evidence (DQ #12). The output therefore has one row per pupil × scoreable subject, built from the pupil dimension crossed with the subject mapping rather than from the responses:
+
+| Situation | `scaled_score` | Flags |
+|---|---|---|
+| ≥ 20 eligible questions in the window | from the table | none |
+| 1–19 eligible questions | from the table | `is_low_evidence = true` |
+| No eligible questions in the window | null | `has_evidence = false` |
+
+The threshold of 20 is a judgement and is set by a dbt var. Below about 20 questions, one question moves the % by 5 points or more, which is several scaled points. `n_answered` and `n_correct` are output alongside the score, so consumers can apply their own threshold. A pupil with no evidence gets a null rather than an imputed score: inventing 100 for an inactive pupil would be worse than saying "unknown".
+
+#### 6. Assumptions this rests on
+
+1. **Atom assessments are pitched at the pupil's own year group.** The GOV.UK tables are calibrated for Year 6 pupils sitting Year 6 papers. Many pupils here are younger, and answer questions written for their year. The method assumes that how well a pupil does on work set for their year shows how well they will do on the Year 6 paper at the end of Year 6. For example, a Year 4 pupil who gets 80% of Year 4 maths right is given the score a Year 6 pupil would get for 80% of the KS2 maths paper. So a Year 4 pupil's score means "on track for X at the end of Year 6", not "would score X if they sat the paper today" (they would score much lower, having not yet been taught most of it). This is the largest assumption. If Atom's questions aren't matched to year group (say, Year 4 questions are easier for a Year 4 pupil than the KS2 paper is for a Year 6 pupil), scores for younger pupils will come out too high. Checking it needs data we don't have, such as Atom pupils' actual SATs results (see What I'd do next).
+2. **Atom % correct is comparable to KS2 % of marks.** KS2 questions carry 1–3 marks, whereas Atom questions are right or wrong. Each Atom question is treated as one mark.
+3. **The proxy papers are adequate** for subjects that have no KS2 test of their own (Science, Verbal Reasoning, Non-Verbal Reasoning).
+
+#### 7. How it fits the table design (for the build PR)
+
+- **Mart:** daily counts per pupil and subject: `n_answered` and `n_correct` per (`pupil_id`, `atom_subject`, `answered_date`). It is incremental, partitioned on `answered_date` and clustered on `pupil_id` and `subject`. It is reusable beyond SATs.
+- **Point-in-time:** the score for any `as_of` and window is a sum over that window in the mart, joined to the seeds. It is a pure function of (`as_of`, the responses up to `as_of`, the vars), so it can be recomputed exactly for any past date.
+- **App table:** materialises the score as of each day in a pupil-subject-date snapshot, or the latest score only. The choice is left to the build PR and depends on what the app needs.
 
 ### Reference data: KS2 conversion tables
 
@@ -68,6 +172,7 @@ _TODO_
 
 ## Data quality issues
 
+Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_01`–`profile_08`), run against `de_raw` on 2026-12-07. To re-run one, compile it with `dbt compile -s <name>`, then run `bq query --use_legacy_sql=false --location=europe-west2 < target/compiled/atom_sats/analyses/<name>.sql`. The handling column is a **proposal**, to be confirmed when the staging models are built.
 Found while profiling the raw tables (aggregate queries only) and while building staging. Tests marked "warn" flag the issue without failing the build.
 
 | # | Issue | Size | Decision |
@@ -106,7 +211,8 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 
 Open questions from profiling, to be settled in the staging and marts work:
 
-- **Which sittings count towards SATs.** Sittings are `summative_assessment` (2,469; 103 assessments; mostly `fixed_question`, plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adaptive`) and `entrance_exam` (26). Proposal: use non-survey summative and mock sittings, and exclude surveys and entrance exams.
+- **Which sittings count towards SATs.** Sittings are `summative_assessment` (2,469; 103 assessments; mostly `fixed_question`, plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adaptive`) and `entrance_exam` (26). Decided: use non-survey summative, mock and entrance-exam sittings, and exclude surveys.
+- **Entrance exams are included (decided).** They are marked tests in the same subjects (typically English, maths and reasoning), so they are real attainment evidence, and leaving them out would drop the only evidence some pupils have in a subject. The trade-off: entrance exams for selective schools (11+) are usually harder than the KS2 paper and aimed at a different standard. A pupil's % correct on them may therefore understate their SATs score. The effect is small (26 sittings, against 2,469 summative ones), and pooling over the window dilutes it further. The build PR should carry a `n_answered_entrance_exam` column, so the share of a score coming from entrance exams is visible. If it turns out to matter, entrance exams can be dropped with a one-line filter change.
 - **Subject → KS2 SATs paper mapping (decided).** The brief asks for a score in *every* subject. Atom's subjects don't match the KS2 papers (Reading; Grammar, Punctuation and Spelling, GPS; Mathematics) one-to-one, so each scoreable Atom subject is mapped to the nearest KS2 paper as a **proxy**. That paper's GOV.UK raw-to-scaled table then converts the % correct.
 
   | Atom `subject_name` | KS2 paper used for scaling | Rationale |
@@ -117,7 +223,7 @@ Open questions from profiling, to be settled in the staging and marts work:
   | Science | Mathematics | KS2 science has no scaled-score test; Mathematics is the closest numerical/reasoning proxy |
   | Wellbeing | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
   | Screeners | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
-  | Non-Verbal Reasoning | _open: not yet mapped_ | Needs a decision |
+  | Non-Verbal Reasoning | Mathematics | Pattern, sequence and spatial reasoning (shapes, rotations, number-like series) are closest to the problem-solving and geometry in the maths paper; nothing in NVR is language-based, so neither English paper fits |
 
   The mapping lives in a seed, so it is explicit and easy to change. Each pupil gets one scaled score per Atom subject, and the score records which KS2 paper was used for scaling, so a proxy score is never confused with a like-for-like one.
   **Follow-up:** check whether any `topic_id` / `subtopic_id` in `course_hierarchy` can tell Reading apart from GPS content within English (and Verbal Reasoning). If so, English could be split across the two papers instead of being treated wholesale as Reading. See "What I'd do next".
@@ -130,6 +236,8 @@ _TODO_
 
 ## What I'd do next
 
+- **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
+- **Latest-round score.** Add a score from each pupil's most recent assessment round (consecutive active days grouped together), as a sharper view of current attainment than a fixed 30-day window, which is mostly empty under termly assessment.
 - **Split English into Reading vs GPS.** Investigate whether `topic_id` / `subtopic_id` in `course_hierarchy` identify reading-comprehension vs grammar/punctuation/spelling content, and if so, replace the subject-level proxy mapping with a topic-level one.
 
 ## AI usage
