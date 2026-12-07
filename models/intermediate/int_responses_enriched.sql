@@ -1,27 +1,62 @@
 {#-
-    One row per response, enriched with its sitting, question hierarchy and pupil.
+    Responses enriched with their sitting, question hierarchy and pupil, **versioned for audit**.
     Enrichment only: no dedupe, no filters, no scoring rules (those live in marts).
 
-    Incremental: insert_overwrite on daily answered_at partitions. Two modes:
+    Grain: one row per version of a response (`response_version_id`). The current version of
+    each response has `is_superseded = false`. When a response's values change in the source
+    (e.g. `is_correct` corrected), the old version is not overwritten: it is soft-deleted
+    (`is_superseded = true`, `superseded_at`, `superseded_reason = 'corrected'`) and a new
+    version is inserted with its own `ingested_at`. A response that disappears from the source
+    is soft-deleted with `superseded_reason = 'removed_from_source'`.
 
-    - Normal run: rebuilds the last `responses_lookback_days` days (default 3) before
-      the latest day already loaded. The window is anchored to the table's own
-      max(answered_at), not the wall clock, and truncated to a day boundary so that
-      whole partitions are replaced. Only days that have rows in the window are
-      replaced (dynamic partitions).
+    Incremental: insert_overwrite on daily answered_at partitions. Each run reads the window
+    from staging and from this table, and rewrites the window's partitions with:
+      carried_forward  : every existing row in the window not superseded by this run
+                         (past versions, and current versions whose values are unchanged)
+      newly_superseded : current versions that changed or vanished, now flagged
+      new_versions     : new responses, and new values of changed responses
+    With unchanged staging, the output equals what is already there, so reruns are idempotent.
 
-    - Backfill run (vars `backfill_start_date` and `backfill_end_date`, inclusive):
-      reloads exactly those days. The days are passed as static `partitions`, so every
-      listed day is cleared and rewritten, including days that are now empty.
+    Window:
+      - normal run: from `responses_lookback_days` (default 3) days before the latest loaded day,
+        anchored to this table's own data (not the wall clock), truncated to a day boundary.
+      - backfill run (vars `backfill_start_date`/`backfill_end_date`): exactly those days.
 
-    A first build or --full-refresh ignores both and loads everything.
+    --full-refresh is ignored unless `allow_audit_full_refresh: true` is also passed, because it
+    rebuilds from staging and discards all superseded versions.
 -#}
 
-{%- set backfill_days = get_backfill_days() -%}
-{%- set backfill_partitions = [] -%}
-{%- for day in backfill_days -%}
-    {%- do backfill_partitions.append("timestamp('" ~ day ~ "')") -%}
-{%- endfor -%}
+{%- set business_columns = [
+    'response_id', 'pupil_id', 'session_id', 'question_id', 'question_number',
+    'is_correct', 'is_no_attempt', 'seconds_taken', 'answered_at', 'answered_date',
+    'subject_id', 'subject_name', 'topic_id', 'subtopic_id', 'atom_id',
+    'has_sitting', 'assessment_id', 'session_type', 'sitting_style', 'year_group_at_sitting',
+    'total_questions', 'is_sitting_complete', 'is_sitting_deleted',
+    'sitting_started_at', 'sitting_finished_at', 'is_pupil_deleted',
+] -%}
+{%- set version_columns = ['record_hash', 'ingested_at', 'is_superseded', 'superseded_at', 'superseded_reason'] -%}
+{%- set all_columns = ['response_version_id'] + business_columns + version_columns -%}
+
+{#- One timestamp per dbt invocation: every version written by this run shares it. -#}
+{%- set run_ts_literal = "'" ~ run_started_at.isoformat() ~ "'" -%}
+
+{%- set backfill = get_backfill_window() -%}
+{%- set window_filter -%}
+    {%- if backfill -%}
+        answered_at >= timestamp('{{ backfill.start }}')
+        and answered_at < timestamp('{{ backfill.end_exclusive }}')
+    {%- else -%}
+        answered_at >= (
+            select
+                timestamp_sub(
+                    timestamp_trunc(max(existing.answered_at), day),
+                    interval {{ var('responses_lookback_days', 3) }} day
+                )
+            from {{ this }} as existing
+            where not existing.is_superseded
+        )
+    {%- endif -%}
+{%- endset -%}
 
 {{
     config(
@@ -32,9 +67,9 @@
             'data_type': 'timestamp',
             'granularity': 'day',
         },
-        partitions=(backfill_partitions if backfill_partitions else none),
         cluster_by=['pupil_id', 'subject_id'],
         on_schema_change='fail',
+        full_refresh=(none if var('allow_audit_full_refresh', false) else false),
     )
 }}
 
@@ -53,22 +88,8 @@ responses as (
         seconds_taken,
         answered_at
     from {{ ref('stg_de_raw__responses') }}
-
-    {% if is_incremental() and backfill_days %}
-        -- backfill: exactly the requested days
-        where
-            answered_at >= timestamp('{{ backfill_days[0] }}')
-            and answered_at < timestamp_add(timestamp('{{ backfill_days[-1] }}'), interval 1 day)
-    {% elif is_incremental() %}
-        -- normal run: lookback window before the latest loaded day
-        where answered_at >= (
-            select
-                timestamp_sub(
-                    timestamp_trunc(max(existing.answered_at), day),
-                    interval {{ var('responses_lookback_days', 3) }} day
-                )
-            from {{ this }} as existing
-        )
+    {% if is_incremental() %}
+        where {{ window_filter }}
     {% endif %}
 
 ),
@@ -112,7 +133,7 @@ pupils as (
 
 ),
 
-final as (
+enriched as (
 
     select
         -- response
@@ -157,6 +178,132 @@ final as (
     left join pupils
         on responses.pupil_id = pupils.pupil_id
 
-)
+),
+
+-- Fingerprint of every enriched value: a new version is written when any of them changes.
+hashed as (
+
+    select
+        {% for column in business_columns -%}
+            {{ column }},
+        {% endfor -%}
+        {{ dbt_utils.generate_surrogate_key(business_columns) }} as record_hash
+    from enriched
+
+),
+
+{% if is_incremental() %}
+
+    -- Every version already stored for the window, current and superseded.
+    existing_versions as (
+
+        select
+        {% for column in all_columns -%}
+                {{ column }}{{ "," if not loop.last }}
+        {% endfor %}
+        from {{ this }}
+        where {{ window_filter }}
+
+    ),
+
+    current_versions as (
+
+        select
+        {% for column in all_columns -%}
+                {{ column }}{{ "," if not loop.last }}
+        {% endfor %}
+        from existing_versions
+        where not is_superseded
+
+    ),
+
+    -- New responses, and new values of responses whose current version differs.
+    new_versions as (
+
+        select
+            {{ dbt_utils.generate_surrogate_key(['hashed.response_id', run_ts_literal]) }} as response_version_id,
+            {% for column in business_columns -%}
+                hashed.{{ column }},
+            {% endfor -%}
+            hashed.record_hash,
+            timestamp({{ run_ts_literal }}) as ingested_at,
+            false as is_superseded,
+            cast(null as timestamp) as superseded_at,
+            cast(null as string) as superseded_reason
+        from hashed
+        left join current_versions
+            on hashed.response_id = current_versions.response_id
+        where
+            current_versions.response_id is null
+            or current_versions.record_hash != hashed.record_hash
+
+    ),
+
+    -- Current versions that changed or vanished from the source: soft-deleted, never dropped.
+    newly_superseded as (
+
+        select
+            current_versions.response_version_id,
+            {% for column in business_columns -%}
+                current_versions.{{ column }},
+            {% endfor -%}
+            current_versions.record_hash,
+            current_versions.ingested_at,
+            true as is_superseded,
+            timestamp({{ run_ts_literal }}) as superseded_at,
+            if(hashed.response_id is null, 'removed_from_source', 'corrected') as superseded_reason
+        from current_versions
+        left join hashed
+            on current_versions.response_id = hashed.response_id
+        where
+            hashed.response_id is null
+            or hashed.record_hash != current_versions.record_hash
+
+    ),
+
+    -- Everything else already stored: past versions, and current versions that are unchanged.
+    carried_forward as (
+
+        select
+        {% for column in all_columns -%}
+                existing_versions.{{ column }}{{ "," if not loop.last }}
+        {% endfor %}
+        from existing_versions
+        left join newly_superseded
+            on existing_versions.response_version_id = newly_superseded.response_version_id
+        where newly_superseded.response_version_id is null
+
+    ),
+
+    final as (
+
+        select * from carried_forward
+        union all
+        select * from newly_superseded
+        union all
+        select * from new_versions
+
+    )
+
+{% else %}
+
+    -- First build: every response gets its first version.
+    final as (
+
+        select
+            {{ dbt_utils.generate_surrogate_key(['response_id', run_ts_literal]) }} as response_version_id,
+            {% for column in business_columns -%}
+                {{ column }},
+            {% endfor -%}
+            record_hash,
+            timestamp({{ run_ts_literal }}) as ingested_at,
+            false as is_superseded,
+            cast(null as timestamp) as superseded_at,
+            cast(null as string) as superseded_reason
+        from hashed
+
+    )
+
+{% endif %}
 
 select * from final
