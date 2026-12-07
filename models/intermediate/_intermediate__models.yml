@@ -1,0 +1,230 @@
+version: 2
+
+models:
+  - name: int_responses_enriched
+    description: >
+      Responses (questions answered), enriched with their sitting, their place in the course
+      hierarchy, and their pupil, and **versioned for audit**. One row per version of a
+      response. Filter `not is_superseded` for the current state: one row per response.
+
+
+      **Versioning.** A correction in the source (e.g. `is_correct` changed) never overwrites
+      a row. The old version is soft-deleted (`is_superseded = true`, `superseded_at`,
+      `superseded_reason = 'corrected'`) and a new version is inserted with its own
+      `ingested_at`. A response that disappears from the source is soft-deleted with
+      `superseded_reason = 'removed_from_source'`. A version changes when any enriched value
+      changes (`record_hash`), including sitting, pupil or hierarchy values. What the table
+      said at system time T is `ingested_at <= T and (superseded_at is null or superseded_at > T)`.
+
+
+      **Enrichment only.** Every response in `stg_de_raw__responses` is kept (left joins),
+      including repeat answers to the same question in a sitting (DQ #1) and responses with
+      no matching sitting (DQ #3, `has_sitting = false`). Deduplication, soft-delete
+      filtering and scoring eligibility are decided in marts.
+
+
+      **Incremental.** `insert_overwrite` on daily `answered_at` partitions, clustered on
+      `pupil_id`, `subject_id`. Each run rewrites the partitions from
+      `responses_lookback_days` (var, default 3) days before the latest day already loaded,
+      carrying every existing version forward. The window is anchored to the table's own
+      data, not the wall clock, and unchanged staging produces exactly the rows already
+      stored, so reruns are idempotent. Older days are reprocessed only by a backfill.
+
+
+      **Backfill.** Set the vars `backfill_start_date` and `backfill_end_date` (inclusive,
+      'YYYY-MM-DD') to reprocess exactly those days. See the README, "Backfilling corrected
+      history".
+
+
+      **Full refresh is blocked** (`full_refresh: false`) because it would discard every
+      superseded version. Pass `--full-refresh --vars '{allow_audit_full_refresh: true}'`
+      to rebuild deliberately.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_de_raw__responses')
+          config:
+            where: "not is_superseded"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "(superseded_at is not null) = is_superseded"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "(superseded_reason is not null) = is_superseded"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "superseded_at is null or superseded_at > ingested_at"
+    columns:
+      - name: response_version_id
+        description: >
+          Primary key. One version of one response: a surrogate key of `response_id` and
+          the `ingested_at` of the run that wrote it.
+        data_tests:
+          - unique
+          - not_null
+      - name: response_id
+        description: The response (one answer to one question). Unique among current versions.
+        data_tests:
+          - not_null
+          - unique:
+              config:
+                where: "not is_superseded"
+      - name: pupil_id
+        description: The pupil who answered (as recorded on the response).
+        data_tests:
+          - not_null
+      - name: session_id
+        description: The sitting this answer belongs to. May have no row in the sittings table (see `has_sitting`).
+        data_tests:
+          - not_null
+      - name: question_id
+        description: The question answered.
+        data_tests:
+          - not_null
+      - name: question_number
+        description: Position of the question within the sitting.
+      - name: is_correct
+        description: True if the pupil answered the question correctly.
+      - name: is_no_attempt
+        description: True if the pupil was shown the question but did not attempt it.
+      - name: seconds_taken
+        description: Time spent on the question, in seconds.
+      - name: answered_at
+        description: When the answer was submitted. Event timestamp and partition column (daily).
+        data_tests:
+          - not_null
+      - name: answered_date
+        description: "`date(answered_at)` (UTC). Grain of the planned daily marts."
+      - name: subject_id
+        description: Subject of the question, from the course hierarchy. Cluster key.
+        data_tests:
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name.
+      - name: topic_id
+        description: Topic of the question.
+      - name: subtopic_id
+        description: Subtopic of the question.
+      - name: atom_id
+        description: Atom content item the question belongs to (meaning undocumented in the source).
+      - name: has_sitting
+        description: True if the response's `session_id` matches a row in `assessment_sittings`. When false, all sitting columns are null.
+        data_tests:
+          - not_null
+      - name: assessment_id
+        description: The assessment that was sat.
+      - name: session_type
+        description: >
+          Kind of session, taken from the sitting (`summative_assessment`, `entrance_exam`,
+          `mock_session`). The responses' own `session_type` is a constant `MOCK_TEST` and is
+          dropped (DQ #1).
+      - name: sitting_style
+        description: How the sitting's questions were served (`fixed_question`, `survey`, `non_adaptive`, `adaptive`).
+      - name: year_group_at_sitting
+        description: The pupil's school year group when they sat the assessment. Includes out-of-range values (DQ #4).
+      - name: total_questions
+        description: Number of questions in the assessment.
+      - name: is_sitting_complete
+        description: True if the pupil finished the sitting.
+      - name: is_sitting_deleted
+        description: Soft-delete flag on the sitting. Not filtered here.
+      - name: sitting_started_at
+        description: When the sitting started. Sometimes null (DQ #5).
+      - name: sitting_finished_at
+        description: When the sitting finished. Null if not finished.
+      - name: is_pupil_deleted
+        description: Soft-delete flag on the pupil. Not filtered here.
+      - name: record_hash
+        description: >
+          Fingerprint (`dbt_utils.generate_surrogate_key`) of every enriched column. A new
+          version is written when it differs from the current version's.
+        data_tests:
+          - not_null
+      - name: ingested_at
+        description: >
+          When this version was written: the start time of the dbt run (`run_started_at`),
+          shared by every row the run wrote. System time, not event time. Not used in any
+          business logic; it only stamps new versions, so reruns on unchanged data don't move it.
+        data_tests:
+          - not_null
+      - name: is_superseded
+        description: >
+          Soft-delete flag. False for the current version of each response. True once a later
+          version replaced it, or the response disappeared from the source.
+        data_tests:
+          - not_null
+      - name: superseded_at
+        description: When this version was soft-deleted (the `ingested_at` of the superseding run). Null if current.
+      - name: superseded_reason
+        description: >
+          Why the version was soft-deleted: `corrected` (a newer version exists) or
+          `removed_from_source` (the response no longer exists in staging). Null if current.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["corrected", "removed_from_source"]
+
+unit_tests:
+  # Synthetic rows only. Backfill vars fix the window so the tests don't depend on max(answered_at).
+  - name: test_int_responses_enriched_correction_supersedes_old_version
+    description: >
+      A stored response whose `is_correct` is later corrected in the source: the old version is
+      kept and soft-deleted as `corrected`, and a new current version carries the corrected mark.
+    model: int_responses_enriched
+    overrides:
+      macros:
+        is_incremental: true
+      vars:
+        backfill_start_date: "2026-03-01"
+        backfill_end_date: "2026-03-31"
+    given:
+      - input: ref('stg_de_raw__responses')
+        rows:
+          - {response_id: r1, pupil_id: p1, session_id: s1, question_id: q1, is_correct: true, is_no_attempt: false, answered_at: "2026-03-05 10:00:00"}
+      - input: ref('stg_de_raw__assessment_sittings')
+        rows:
+          - {session_id: s1}
+      - input: ref('stg_de_raw__course_hierarchy')
+        rows:
+          - {question_id: q1, subject_id: maths}
+      - input: ref('stg_de_raw__pupils')
+        rows:
+          - {pupil_id: p1, is_deleted: false}
+      - input: this
+        rows:
+          - {response_version_id: v1, response_id: r1, pupil_id: p1, session_id: s1, question_id: q1, is_correct: false, answered_at: "2026-03-05 10:00:00", record_hash: stale-hash, ingested_at: "2026-03-06 00:00:00", is_superseded: false}
+    expect:
+      rows:
+        # The new version's id and ingested_at come from the run's start time, so they aren't asserted.
+        - {response_id: r1, is_correct: false, is_superseded: true, superseded_reason: corrected}
+        - {response_id: r1, is_correct: true, is_superseded: false, superseded_reason: null}
+
+  - name: test_int_responses_enriched_keeps_history_and_soft_deletes_removed
+    description: >
+      Past superseded versions are carried forward untouched, and a current version whose
+      response vanished from the source is soft-deleted as `removed_from_source`, not dropped.
+    model: int_responses_enriched
+    overrides:
+      macros:
+        is_incremental: true
+      vars:
+        backfill_start_date: "2026-03-01"
+        backfill_end_date: "2026-03-31"
+    given:
+      - input: ref('stg_de_raw__responses')
+        rows: []
+      - input: ref('stg_de_raw__assessment_sittings')
+        rows: []
+      - input: ref('stg_de_raw__course_hierarchy')
+        rows: []
+      - input: ref('stg_de_raw__pupils')
+        rows: []
+      - input: this
+        rows:
+          - {response_version_id: v1, response_id: r1, is_correct: false, answered_at: "2026-03-05 10:00:00", record_hash: h1, ingested_at: "2026-03-06 00:00:00", is_superseded: true, superseded_at: "2026-03-07 00:00:00", superseded_reason: corrected}
+          - {response_version_id: v2, response_id: r1, is_correct: true, answered_at: "2026-03-05 10:00:00", record_hash: h2, ingested_at: "2026-03-07 00:00:00", is_superseded: false}
+          - {response_version_id: v3, response_id: r2, is_correct: true, answered_at: "2026-04-05 10:00:00", record_hash: h3, ingested_at: "2026-04-06 00:00:00", is_superseded: false}
+    expect:
+      rows:
+        - {response_version_id: v1, is_superseded: true, superseded_reason: corrected}
+        - {response_version_id: v2, is_superseded: true, superseded_reason: removed_from_source}

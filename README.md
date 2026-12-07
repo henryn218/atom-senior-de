@@ -27,6 +27,12 @@ uv run dbt build
 
 _TODO: lineage diagram_
 
+### Models
+
+| Model | Layer | Grain | Materialisation | What it does |
+|---|---|---|---|---|
+| `int_responses_enriched` | intermediate | one row per **version** of a response (`response_version_id`); `not is_superseded` gives one row per `response_id` | incremental (`insert_overwrite`), partitioned daily on `answered_at`, clustered on `pupil_id`, `subject_id` | Left-joins every response to its sitting, course hierarchy and pupil. Keeps an audit trail: a corrected response is soft-deleted (`is_superseded`) and a new version is inserted, never overwritten (see "Audit trail" below). Enrichment only: it keeps repeat answers and responses with no sitting (`has_sitting = false`), and does not filter soft deletes. Those decisions are made in marts. The sitting's `session_type` replaces the responses' constant `MOCK_TEST`. |
+
 ## SATs scaling method
 
 ### Step 1: methodology (proposed)
@@ -164,11 +170,66 @@ All published by the Standards and Testing Agency on GOV.UK, Crown copyright, [O
 
 ## Point-in-time and idempotency
 
-_TODO_
+### Audit trail: versions, not overwrites
+
+`int_responses_enriched` never overwrites a response. If a response's values change in the source, for example a mark that was ingested as incorrect and later corrected to correct:
+
+- The version already stored is **soft-deleted**: `is_superseded = true`, `superseded_at` = when the correction was ingested, `superseded_reason = 'corrected'`.
+- A **new version** is inserted with the corrected values, `is_superseded = false` and its own `ingested_at`.
+- A response that disappears from the source is soft-deleted with `superseded_reason = 'removed_from_source'`, not dropped.
+
+A version changes when any enriched value changes (`record_hash` over every column), so a corrected sitting, pupil or question also creates new versions of its responses.
+
+| Column | Meaning |
+|---|---|
+| `response_version_id` | Primary key: one version of one response (`response_id` + `ingested_at`) |
+| `record_hash` | Fingerprint of every enriched value; a new version is written when it changes |
+| `ingested_at` | When this version was written: the dbt run's start time (`run_started_at`), shared by every row the run wrote |
+| `is_superseded` | Soft-delete flag; false for the current version |
+| `superseded_at` / `superseded_reason` | When and why it was soft-deleted (`corrected` or `removed_from_source`); null if current |
+
+This gives the table **two time axes**. `answered_at` is event time: when the pupil answered. `ingested_at` / `superseded_at` is system time: when the warehouse believed it.
+
+- **Current state** (what marts use): `where not is_superseded`.
+- **What the app could have shown at time T:** `where ingested_at <= T and (superseded_at is null or superseded_at > T)`.
+- **Marks that were later corrected:** `superseded_reason = 'corrected'` rows, joined on `response_id` to the current version. This shows a mark the app displayed that later changed.
+
+`ingested_at` is system metadata, not business logic, so it doesn't break determinism. It is only stamped on new versions; rows carried forward keep their original value.
+
+### Re-runnability and incremental design
+
+- **How a run works.** Each run reads a window of days from staging, and the same days from the table itself. It then rewrites those daily partitions (`insert_overwrite`) with three sets of rows:
+  - every stored row that isn't affected: past versions, and current versions whose values are unchanged;
+  - the current versions that changed or vanished, now soft-deleted;
+  - new versions.
+  Rows are carried forward rather than replaced, so no history is lost. A day never becomes empty, because removed responses stay as soft-deleted rows.
+- **Idempotent.** With unchanged staging, a run writes exactly the rows already stored, with the same `ingested_at`. Verified: a normal run and a backfill over the full date range both left the table at 63,707 rows, with every test passing.
+- **Deterministic window.** The window starts `responses_lookback_days` (dbt var, default 3) days before the latest loaded day, truncated to midnight. It is anchored to the table's own latest `answered_at`, not to `current_timestamp()`. `insert_overwrite` replaces whole daily partitions, so a mid-day cutoff would drop the start of that day.
+- **Event time is preserved.** `answered_at` and the sitting start and finish are carried through untouched, so marts can rebuild any `as_of` date.
+- **Changes outside the window wait for a backfill.** Staging changes to days older than the window aren't picked up by a normal run. That covers late responses, corrected history, and changes to sittings, pupils or the hierarchy. Run a backfill (below) for those days.
+- **Full refresh is blocked.** A `--full-refresh` would rebuild from staging and discard every superseded version, so the model sets `full_refresh: false` and dbt ignores the flag. To rebuild deliberately, accepting the loss of history (for example after a schema change, since `on_schema_change` is `fail`), pass both: `dbt build -s int_responses_enriched --full-refresh --vars '{allow_audit_full_refresh: true}'`.
+- **Known risk:** a response with a far-future `answered_at`, such as a clock error, would move the window anchor (`max(answered_at)`) forward. Later runs would then stop reprocessing recent days. See "What I'd do next".
+
+### Backfilling corrected history
+
+When rows for a past period are corrected in the source, reprocess exactly those days, and rebuild everything downstream (`+`) for them:
+
+```bash
+uv run dbt build -s int_responses_enriched+ \
+  --vars '{backfill_start_date: "2026-03-01", backfill_end_date: "2026-03-31"}'
+```
+
+- Both dates are inclusive UTC days. The macro `get_backfill_window` turns them into a date range, and stops the run at compile time if only one is set, a date doesn't parse, or the end is before the start.
+- The backfill compares staging with the stored current versions for those days, in the same way as a normal run. Changed responses get a new version and their old one is soft-deleted. Removed responses are soft-deleted. Unchanged responses are left exactly as they are. A backfill is therefore safe to repeat, and the audit trail records what it corrected.
+- Responses whose `answered_at` was itself corrected must have both the old and the new day inside the range. If the old day is outside, its version isn't superseded, and the `unique` test on current `response_id`s fails.
+- If the correction is to a dimension (a sitting, pupil or question), backfill the days whose responses it touches. If the affected period is unknown, backfill the full date range: this is the history-preserving equivalent of a full refresh.
 
 ## Scaling to production volumes
 
-_TODO_
+- **`int_responses_enriched`** is partitioned by day on `answered_at`, so marts that filter on an answer-date range read only those partitions. It is clustered on `pupil_id`, `subject_id`, the keys the scoring marts group and filter by. Incremental runs read only the lookback window of responses. The three dimension tables are small (at most about 10k rows) and are read in full.
+- **Versioning cost.** Each run reads the window's partitions from the table as well as from staging, and compares one `record_hash` per response. Corrections are rare, so the table grows by roughly one row per correction, not per run. Consumers filter `not is_superseded`. If superseded rows ever became a large share of the table, add `is_superseded` as a third cluster key.
+- **Limitation: the source isn't partitioned.** `de_raw.responses` has no partitioning or clustering (checked with `bq show`), so even an incremental run scans the source in full. At production scale it should be partitioned on `answered_at`, and then the window filter would prune it too.
+- **For the scoring mart:** "latest answer per (`session_id`, `question_id`)" needs a session's full history, and sittings can run for up to 47 days (DQ #9). An incremental mart therefore needs a lookback at least as long as the longest sitting, or a rebuild of the sessions that were touched. `int_responses_enriched` keeps every attempt, so it doesn't constrain that choice.
 
 ## Data quality issues
 
@@ -235,6 +296,11 @@ Open questions from profiling, to be settled in the staging and marts work:
 _TODO_
 
 ## What I'd do next
+
+- **Guard the incremental window anchor.** Add a warn-level test that `answered_at` is not in the future (tests may use the current time, business logic may not). Or cap the anchor at the latest plausible day, so one bad timestamp can't freeze the window.
+- **Keep `int_responses_enriched` in step with late data and dimension changes.** Schedule a periodic backfill over a wider range (for example the past 60 days, which covers the longest sitting), or reprocess the responses whose sitting, pupil or question changed. Partition `de_raw.responses` on `answered_at` so that incremental runs stop scanning the whole source.
+- **Source ingestion timestamps.** `ingested_at` is the dbt run time, because `de_raw` has no load timestamp. If the raw tables carried one (for example from the loader), use it instead, so that system time reflects when Atom received the correction rather than when dbt next ran.
+- **Expose the audit trail to the app.** Add a mart and app table of corrected marks (superseded `corrected` versions alongside the current value), so that the app can flag or explain a score that changed.
 
 - **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
 - **Latest-round score.** Add a score from each pupil's most recent assessment round (consecutive active days grouped together), as a sharper view of current attainment than a fixed 30-day window, which is mostly empty under termly assessment.
