@@ -59,13 +59,27 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 | 10 | **`seconds_taken` = 0 or null** | 3,156 zeros (≈ the 3,279 no-attempts); 25 nulls | Not used for scoring; leave as is |
 | 11 | **Fewer distinct questions than `total_questions` in complete sittings** | 49 complete sittings (9 have fewer rows than `total_questions`) | Score on questions actually answered; unanswered ones count as incorrect only if the sitting is complete (see Assumptions) |
 | 12 | **Pupils with no activity** | 61 of 242 have no sittings and no responses; 17 more have sittings but no responses | Still listed in the pupil dimension, with a null SATs score and a flag, so that "every pupil" is visibly covered |
+| 13 | **Wellbeing and Screeners have no meaningful correct/incorrect values** | 93 + 181 questions in `course_hierarchy` | Excluded from SATs scoring (see the subject mapping under Assumptions) |
 
 ## Assumptions
 
 Open questions from profiling, to be settled in the staging and marts work:
 
 - **Which sittings count towards SATs.** Sittings are `summative_assessment` (2,469; 103 assessments; mostly `fixed_question`, plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adaptive`) and `entrance_exam` (26). Proposal: use non-survey summative and mock sittings, and exclude surveys and entrance exams.
-- **Which subjects count.** The hierarchy covers English, Maths, Science, Verbal Reasoning, Non-Verbal Reasoning, Screeners and Wellbeing. KS2 SATs cover English (reading, GPS) and Maths. Proposal: score English and Maths only, and keep the other subjects in the wider marts.
+- **Subject → KS2 SATs paper mapping (decided).** The brief asks for a score in *every* subject. Atom's subjects don't match the KS2 papers (Reading; Grammar, Punctuation and Spelling, GPS; Mathematics) one-to-one, so each scoreable Atom subject is mapped to the nearest KS2 paper as a **proxy**. That paper's GOV.UK raw-to-scaled table then converts the % correct.
+
+  | Atom `subject_name` | KS2 paper used for scaling | Rationale |
+  |---|---|---|
+  | English | Reading | The hierarchy has no reading-vs-GPS split at subject level, so all English is treated as reading |
+  | Verbal Reasoning | GPS | Closest language-mechanics skill set (vocabulary, word structure, spelling patterns) |
+  | Maths | Mathematics | Direct match |
+  | Science | Mathematics | KS2 science has no scaled-score test; Mathematics is the closest numerical/reasoning proxy |
+  | Wellbeing | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
+  | Screeners | not scored | No meaningful correct/incorrect values (checked by aggregate query) |
+  | Non-Verbal Reasoning | _open: not yet mapped_ | Needs a decision |
+
+  The mapping lives in a seed, so it is explicit and easy to change. Each pupil gets one scaled score per Atom subject, and the score records which KS2 paper was used for scaling, so a proxy score is never confused with a like-for-like one.
+  **Follow-up:** check whether any `topic_id` / `subtopic_id` in `course_hierarchy` can tell Reading apart from GPS content within English (and Verbal Reasoning). If so, English could be split across the two papers instead of being treated wholesale as Reading. See "What I'd do next".
 - **Retakes.** 10 pupil-assessment pairs were sat more than once (max 3). No pupil saw the same question twice across sittings, so retakes appear to draw different questions. Proposal: every sitting counts, and point-in-time scores use the sittings up to `as_of`.
 - **No-attempts** (`is_no_attempt`, 3,279 rows; never correct) count as incorrect.
 
@@ -75,7 +89,7 @@ _TODO_
 
 ## What I'd do next
 
-_TODO_
+- **Split English into Reading vs GPS.** Investigate whether `topic_id` / `subtopic_id` in `course_hierarchy` identify reading-comprehension vs grammar/punctuation/spelling content, and if so, replace the subject-level proxy mapping with a topic-level one.
 
 ## AI usage
 
