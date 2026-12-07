@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+
+# dbt
+target/
+dbt_packages/
+logs/
+.user.yml
+
+# Local config / secrets
+.env
+.claude/settings.local.json
+
+# Data exports must never be committed (see .claude/CLAUDE.md data governance)
+*.parquet
+*.jsonl
+/exports/
+
+.DS_Store
