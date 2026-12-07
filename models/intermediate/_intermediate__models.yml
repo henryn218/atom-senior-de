@@ -1,0 +1,97 @@
+version: 2
+
+models:
+  - name: int_responses_enriched
+    description: >
+      One row per response (question answered), enriched with its sitting, its place in
+      the course hierarchy, and its pupil. This is the response-grain building block for
+      marts such as daily pupil-subject performance and SATs scaled scores.
+
+
+      **Enrichment only.** Every response in `stg_de_raw__responses` is kept (left joins),
+      including repeat answers to the same question in a sitting (DQ #1) and responses with
+      no matching sitting (DQ #3, `has_sitting = false`). Deduplication, soft-delete
+      filtering and scoring eligibility are decided in marts.
+
+
+      **Incremental.** `insert_overwrite` on daily `answered_at` partitions, clustered on
+      `pupil_id`, `subject_id`. Each run rebuilds the partitions from
+      `responses_lookback_days` (var, default 3) days before the latest day already loaded.
+      The window is anchored to the table's own data, not the wall clock, so re-runs give
+      the same result. Late responses beyond the window, and changes to sittings, pupils or
+      the hierarchy, reach older partitions only on `--full-refresh`.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_de_raw__responses')
+    columns:
+      - name: response_id
+        description: Primary key. One answer to one question.
+        data_tests:
+          - unique
+          - not_null
+      - name: pupil_id
+        description: The pupil who answered (as recorded on the response).
+        data_tests:
+          - not_null
+      - name: session_id
+        description: The sitting this answer belongs to. May have no row in the sittings table (see `has_sitting`).
+        data_tests:
+          - not_null
+      - name: question_id
+        description: The question answered.
+        data_tests:
+          - not_null
+      - name: question_number
+        description: Position of the question within the sitting.
+      - name: is_correct
+        description: True if the pupil answered the question correctly.
+      - name: is_no_attempt
+        description: True if the pupil was shown the question but did not attempt it.
+      - name: seconds_taken
+        description: Time spent on the question, in seconds.
+      - name: answered_at
+        description: When the answer was submitted. Event timestamp and partition column (daily).
+        data_tests:
+          - not_null
+      - name: answered_date
+        description: "`date(answered_at)` (UTC). Grain of the planned daily marts."
+      - name: subject_id
+        description: Subject of the question, from the course hierarchy. Cluster key.
+        data_tests:
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name.
+      - name: topic_id
+        description: Topic of the question.
+      - name: subtopic_id
+        description: Subtopic of the question.
+      - name: atom_id
+        description: Atom content item the question belongs to (meaning undocumented in the source).
+      - name: has_sitting
+        description: True if the response's `session_id` matches a row in `assessment_sittings`. When false, all sitting columns are null.
+        data_tests:
+          - not_null
+      - name: assessment_id
+        description: The assessment that was sat.
+      - name: session_type
+        description: >
+          Kind of session, taken from the sitting (`summative_assessment`, `entrance_exam`,
+          `mock_session`). The responses' own `session_type` is a constant `MOCK_TEST` and is
+          dropped (DQ #1).
+      - name: sitting_style
+        description: How the sitting's questions were served (`fixed_question`, `survey`, `non_adaptive`, `adaptive`).
+      - name: year_group_at_sitting
+        description: The pupil's school year group when they sat the assessment. Includes out-of-range values (DQ #4).
+      - name: total_questions
+        description: Number of questions in the assessment.
+      - name: is_sitting_complete
+        description: True if the pupil finished the sitting.
+      - name: is_sitting_deleted
+        description: Soft-delete flag on the sitting. Not filtered here.
+      - name: sitting_started_at
+        description: When the sitting started. Sometimes null (DQ #5).
+      - name: sitting_finished_at
+        description: When the sitting finished. Null if not finished.
+      - name: is_pupil_deleted
+        description: Soft-delete flag on the pupil. Not filtered here.
