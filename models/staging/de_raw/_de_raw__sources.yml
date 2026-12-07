@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: de_raw
+    description: >
+      Mock pupil activity data provided for the take-home. Pupils sit assessments
+      made up of questions; every question belongs to a subject via a hierarchy of
+      topics and subtopics. Read-only.
+    database: atom-analytics-candidates
+    schema: de_raw
+    tables:
+      - name: responses
+        description: One row per question a pupil answered, including whether they got it right.
+      - name: assessment_sittings
+        description: One row per assessment a pupil sat.
+      - name: pupils
+        description: One row per pupil.
+      - name: course_hierarchy
+        description: One row per question, placing it in the subject -> topic -> subtopic hierarchy.
