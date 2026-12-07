@@ -51,7 +51,7 @@ Starting from `responses`, a response counts towards the score only if:
 |---|---|
 | Deduplicated to one answer per (`session_id`, `question_id`): the latest `answered_at`, with `response_id` as tie-break (DQ #1) | A re-answered question should count once, not up to 5 times |
 | It belongs to a known sitting (DQ #2) | Orphan responses have no assessment type or year group |
-| The sitting is `summative_assessment` (not `survey` style), `mock_session` or `entrance_exam` | These are all marked attainment tests in the scored subjects. Surveys aren't marked. Entrance exams are included (decided): see Assumptions for the trade-off |
+| The sitting is `summative_assessment` (not `survey` style), `mock_session` or `entrance_exam` | These are all marked attainment tests. Surveys aren't marked. Today only summative sittings contribute: every mock and entrance-exam sitting has no responses (DQ #14). Those two types stay in the filter so their answers count if they arrive. See Assumptions |
 | `year_group_at_sitting` is between 1 and 6 (DQ #6) | Outside the primary range, so not KS2 evidence |
 | The question's subject maps to a KS2 paper (Wellbeing and Screeners don't; DQ #13) | No meaningful correct/incorrect values |
 | `answered_at` ≤ `as_of`, and `answered_at` > `as_of` − `window_days` | Point-in-time, plus recency (see 3) |
@@ -233,7 +233,7 @@ uv run dbt build -s int_responses_enriched+ \
 
 ## Data quality issues
 
-Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_01`–`profile_08`), run against `de_raw` on 2026-12-07. To re-run one, compile it with `dbt compile -s <name>`, then run `bq query --use_legacy_sql=false --location=europe-west2 < target/compiled/atom_sats/analyses/<name>.sql`. The handling column is a **proposal**, to be confirmed when the staging models are built.
+Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_01`–`profile_09`), run against `de_raw` on 2026-12-07. To re-run one, compile it with `dbt compile -s <name>`, then run `bq query --use_legacy_sql=false --location=europe-west2 < target/compiled/atom_sats/analyses/<name>.sql`. The handling column is a **proposal**, to be confirmed when the staging models are built.
 Found while profiling the raw tables (aggregate queries only) and while building staging. Tests marked "warn" flag the issue without failing the build.
 
 | # | Issue | Size | Decision |
@@ -256,7 +256,7 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 |---|---|---|---|
 | 1 | **Same question answered more than once in a sitting.** Each repeat has its own `response_id` and the same `question_number`. | 2,082 session-question pairs; 2,411 extra rows (max 5 answers to one question); 747 complete sittings have more rows than `total_questions` | Dedupe in staging to one answer per (`session_id`, `question_id`), keeping the **latest `answered_at`** with `response_id` as tie-break. Open question: first or last answer? |
 | 2 | **Responses with no matching sitting** (`session_id` not in `assessment_sittings`) | 1,433 rows | Keep in staging; flag `has_sitting`. Exclude from sitting-based scores, since there is no assessment, year group or completion status |
-| 3 | **Sittings with no responses** | 79 (68 flagged `is_complete`) | Keep in the sittings model; they contribute nothing to % correct |
+| 3 | **Sittings with no responses** | 79 (68 flagged `is_complete`): all 26 entrance exams, all 14 mocks and 39 summative sittings | Keep in the sittings model; they contribute nothing to % correct. See #14 for the entrance exams and mocks |
 | 4 | **Responses timestamped after the sitting's `finished_at`** | 1,608 rows | Keep, since `answered_at` is the event time. Possibly late sync or re-answers; check overlap with #1 |
 | 5 | **`responses.session_type` is the constant `MOCK_TEST`.** Sittings use `summative_assessment` / `mock_session` / `entrance_exam` | All 63,707 rows | Drop from responses; take `session_type` from the sitting |
 | 6 | **Implausible `year_group_at_sitting`**: years 11, 14 and 15, against a primary range of 1–6 | 25 sittings (10 / 5 / 10) | Keep as found; flag out-of-range (outside 1–6) and exclude from KS2 scoring |
@@ -267,13 +267,14 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 | 11 | **Fewer distinct questions than `total_questions` in complete sittings** | 49 complete sittings (9 have fewer rows than `total_questions`) | Score on questions actually answered; unanswered ones count as incorrect only if the sitting is complete (see Assumptions) |
 | 12 | **Pupils with no activity** | 61 of 242 have no sittings and no responses; 17 more have sittings but no responses | Still listed in the pupil dimension, with a null SATs score and a flag, so that "every pupil" is visibly covered |
 | 13 | **Wellbeing and Screeners have no meaningful correct/incorrect values** | 93 + 181 questions in `course_hierarchy` | Excluded from SATs scoring (see the subject mapping under Assumptions) |
+| 14 | **Entrance-exam and mock sittings have no responses** (`profile_09_entrance_exams`). The 6 pupils who sat an entrance exam have no responses at all: none under other sessions and none among the orphans (#2, which run Nov 2025–Jun 2026). 25 of the 26 entrance-exam sittings are also recorded as Year 11, 14 or 15, so they are the out-of-range sittings in #6; only 1 is Year 6 | 26 entrance-exam sittings (2 assessments, 6 pupils, sat 2–3 Sep 2026); 14 mock sittings (7 assessments, 11 pupils, Aug–Sep 2026); 0 responses in either | Keep both types in the eligibility filter, so their answers count if they arrive. Today they add nothing: every SATs score comes from non-survey summative sittings alone. No pupil-subject depends on them (0 of 317 eligible pupil-subjects have entrance-exam evidence) |
 
 ## Assumptions
 
 Open questions from profiling, to be settled in the staging and marts work:
 
-- **Which sittings count towards SATs.** Sittings are `summative_assessment` (2,469; 103 assessments; mostly `fixed_question`, plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adaptive`) and `entrance_exam` (26). Decided: use non-survey summative, mock and entrance-exam sittings, and exclude surveys.
-- **Entrance exams are included (decided).** They are marked tests in the same subjects (typically English, maths and reasoning), so they are real attainment evidence, and leaving them out would drop the only evidence some pupils have in a subject. The trade-off: entrance exams for selective schools (11+) are usually harder than the KS2 paper and aimed at a different standard. A pupil's % correct on them may therefore understate their SATs score. The effect is small (26 sittings, against 2,469 summative ones), and pooling over the window dilutes it further. The build PR should carry a `n_answered_entrance_exam` column, so the share of a score coming from entrance exams is visible. If it turns out to matter, entrance exams can be dropped with a one-line filter change.
+- **Which sittings count towards SATs.** Sittings are `summative_assessment` (2,469; 103 assessments; mostly `fixed_question`, plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adaptive`) and `entrance_exam` (26). Decided: use non-survey summative, mock and entrance-exam sittings, and exclude surveys. In practice only the summative sittings contribute, because the mock and entrance-exam sittings have no responses (DQ #14).
+- **Entrance exams stay in the filter but contribute nothing today (checked).** In principle they are marked attainment tests and belong in the evidence. In this data they carry none. All 26 entrance-exam sittings have no responses, and the 6 pupils who sat them have no responses anywhere (DQ #14). 25 of the 26 are also recorded as Year 11, 14 or 15, so the year-group rule (1–6) would exclude them anyway. No pupil-subject relies on them, so including or excluding them changes no score. They stay eligible so that, if their answers are loaded later, a Year 6 entrance exam counts like any other marked test. The caveat would then apply: selective-school (11+) papers are usually harder than KS2, so a pupil's % correct on one may understate their SATs score. Re-run `profile_09_entrance_exams` before relying on them. No `n_answered_entrance_exam` column is planned: it would always be 0. Mock sittings are in the same position (14 sittings, no responses).
 - **Subject → KS2 SATs paper mapping (decided).** The brief asks for a score in *every* subject. Atom's subjects don't match the KS2 papers (Reading; Grammar, Punctuation and Spelling, GPS; Mathematics) one-to-one, so each scoreable Atom subject is mapped to the nearest KS2 paper as a **proxy**. That paper's GOV.UK raw-to-scaled table then converts the % correct.
 
   | Atom `subject_name` | KS2 paper used for scaling | Rationale |
@@ -304,6 +305,7 @@ _TODO_
 
 - **Test the year-group assumption.** Compare projected scores with real KS2 results for pupils who have since sat SATs, broken down by the year group the score was projected from. If projections from younger year groups are consistently too high or too low, adjust for it.
 - **Latest-round score.** Add a score from each pupil's most recent assessment round (consecutive active days grouped together), as a sharper view of current attainment than a fixed 30-day window, which is mostly empty under termly assessment.
+- **Ask Atom about the missing entrance-exam and mock responses.** All 40 of these sittings exist but have no responses (DQ #14), which looks like an extract or pipeline gap rather than real behaviour. If the answers can be loaded, re-run `profile_09_entrance_exams` and decide whether 11+ papers need their own conversion rather than the KS2 table.
 - **Split English into Reading vs GPS.** Investigate whether `topic_id` / `subtopic_id` in `course_hierarchy` identify reading-comprehension vs grammar/punctuation/spelling content, and if so, replace the subject-level proxy mapping with a topic-level one.
 
 ## AI usage
