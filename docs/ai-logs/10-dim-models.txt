@@ -1,0 +1,722 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ should this include dim tables at all? For maybe session type, subject, pupil 
+  etc.? Or is it fine just to have the fact table?                              
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Yes, add a couple. Keep them small and only where they do real work. Some
+  dimensions are worth building and some are not.
+
+  Worth building
+
+  - dim_pupils: you need this one. "Every pupil, in every subject" means the
+    output is built from pupils crossed with subjects, not from responses
+    (method §5). Without it, pupils with no evidence drop out. It's also where
+    these belong:
+    - is_deleted
+    - first and last activity dates
+    - year group, derived from sittings (pupils has none)
+
+    That logic shouldn't be repeated in every mart. One catch: year group
+    changes over time. Store year_group_at_sitting on the fact, and only use a
+    "latest year group" attribute on the dim for display.
+  - dim_subjects: worth having, as a thin model over the planned
+    atom_subject_ks2_paper seed and course_hierarchy. It holds:
+    - subject_id and subject_name
+    - ks2_subject_code
+    - is_proxy_paper
+    - is_scoreable (false for Wellbeing and Screeners)
+
+    This gives the pupil × subject cross-join its second side, and keeps the
+    proxy mapping in one documented place.
+
+  Not worth building
+
+  - Session type: leave it on the fact. It's a low-cardinality code with no
+    attributes of its own, so a dim table would only add a join. If you want
+    sitting-level analysis, fct_assessment_sittings (one row per sitting) is the
+    more useful mart, not dim_session_type.
+  - Questions, topics and subtopics: a dim_questions from course_hierarchy would
+    be the obvious next one for the "reusable beyond SATs" marts, such as
+    topic-level performance. SATs scoring doesn't need it, so I'd put it under
+    "What I'd do next" rather than spend your 2-hour budget on it.
+
+  App layer
+
+  Don't copy the dims into app_. The production app DB almost certainly has its
+  own pupils table. Denormalise what the app needs onto the score table:
+  subject_name, ks2_subject_code and is_proxy_paper, keyed on pupil_id. That
+  keeps it flat, with stable keys, which is what the contract asks for.
+
+  Proposed structure
+
+  - fct_pupil_subject_daily_responses (the planned daily counts mart)
+  - dim_pupils
+  - dim_subjects
+  - app_pupil_sats_scores
+
+  Add a sentence to the README on why there's no session-type dim. Reviewers are
+  marking judgement, and "I considered it and here's why not" scores better
+  than leaving it out without comment.
+
+  One unrelated thing: the startup hook says the Data Agent Kit plugin isn't
+  configured. None of this needs it, but I can run the setup if you want.
+
+✻ Cooked for 18s · done 0:04
+
+❯ plan the dim_pupils and dim_subjects build only                               
+
+  Read 1 file, ran 3 shell commands (ctrl+o to expand)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ The plan is written, with a mapping keyed on subject_name, unmapped subjects
+  failing the build, and pupil activity taken from sittings. I've marked English
+  → reading as a direct match, so let me know if you'd rather treat it as a
+  proxy. · summary
+  ⎿  Rejected Claude's plan:
+     ╭─────────────────────────────────────────────────────────────────────────╮
+     │ Plan: dim_pupils and dim_subjects                                       │
+     │                                                                         │
+     │ Context                                                                 │
+     │                                                                         │
+     │ The SATs method (README §5) produces one row per pupil × scoreable      │
+     │ subject, including pupils with no evidence (DQ #12: 61 of 242 pupils    │
+     │ have no activity). That spine has to come from dimensions, not          │
+     │ responses. Today nothing in models/marts/ provides it. The subject →    │
+     │ KS2 paper proxy mapping is "decided" in the README (Assumptions), but   │
+     │ the planned seed atom_subject_ks2_paper doesn't exist yet.              │
+     │                                                                         │
+     │ This PR builds only the two dimensions and the mapping seed they need.  │
+     │ The daily fact, the scoring model and the app table come in later PRs.  │
+     │ No session-type dim: it's a low-cardinality code with no attributes, so │
+     │ it stays on the fact. The README will say so.                           │
+     │                                                                         │
+     │ Branch                                                                  │
+     │                                                                         │
+     │ git worktree add ../atom-senior-de-feat-dim-pupils-subjects -b          │
+     │ feat/dim-pupils-subjects main, then uv sync, uv run dbt deps, and copy  │
+     │ .env.                                                                   │
+     │                                                                         │
+     │ 1. Seed: seeds/atom_subject_ks2_paper.csv (new)                         │
+     │                                                                         │
+     │ One row per Atom subject (7 rows), keyed on subject_name. Subject names │
+     │ are known from the profiling; subject_id values are opaque IDs, which   │
+     │ we don't select under the governance rules.                             │
+     │                                                                         │
+     │ subject_name: English                                                   │
+     │ is_scoreable: true                                                      │
+     │ ks2_subject_code: reading                                               │
+     │ is_proxy_paper: false                                                   │
+     │ mapping_rationale: No reading/GPS split at subject level, so all        │
+     │   English is treated as reading                                         │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Maths                                                     │
+     │ is_scoreable: true                                                      │
+     │ ks2_subject_code: maths                                                 │
+     │ is_proxy_paper: false                                                   │
+     │ mapping_rationale: Direct match                                         │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Verbal Reasoning                                          │
+     │ is_scoreable: true                                                      │
+     │ ks2_subject_code: gps                                                   │
+     │ is_proxy_paper: true                                                    │
+     │ mapping_rationale: … (rationale text from README Assumptions)           │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Science                                                   │
+     │ is_scoreable: true                                                      │
+     │ ks2_subject_code: maths                                                 │
+     │ is_proxy_paper: true                                                    │
+     │ mapping_rationale: …                                                    │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Non-Verbal Reasoning                                      │
+     │ is_scoreable: true                                                      │
+     │ ks2_subject_code: maths                                                 │
+     │ is_proxy_paper: true                                                    │
+     │ mapping_rationale: …                                                    │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Wellbeing                                                 │
+     │ is_scoreable: false                                                     │
+     │ ks2_subject_code: (null)                                                │
+     │ is_proxy_paper: false                                                   │
+     │ mapping_rationale: No meaningful correct/incorrect values               │
+     │ ────────────────────────────────────────                                │
+     │ subject_name: Screeners                                                 │
+     │ is_scoreable: false                                                     │
+     │ ks2_subject_code: (null)                                                │
+     │ is_proxy_paper: false                                                   │
+     │ mapping_rationale: …                                                    │
+     │                                                                         │
+     │ English → reading is treated as a direct match: reading is a real KS2   │
+     │ test of English. Its caveat is recorded in the rationale. Open, low     │
+     │ stakes: whether to flag it is_proxy_paper = true. Default is false.     │
+     │                                                                         │
+     │ seeds/_seeds.yml gets the new entry: column_types, plus these tests:    │
+     │ - subject_name: unique, not_null.                                       │
+     │ - ks2_subject_code: accepted_values gps/reading/maths.                  │
+     │ - dbt_utils.expression_is_true: is_scoreable = (ks2_subject_code is not │
+     │   null).                                                                │
+     │ - Relationship from ks2_subject_code to                                 │
+     │   ks2_scaled_score_tests.subject_code.                                  │
+     │                                                                         │
+     │ seeds/README.md: add a row, and note that this seed is a hand-authored  │
+     │ modelling decision (non-pupil, not GOV.UK data). It is the one          │
+     │ exception to "public reference data only", and is kept as a seed so it  │
+     │ can be reviewed and changed in one place.                               │
+     │                                                                         │
+     │ 2. models/marts/dim_subjects.sql (new)                                  │
+     │                                                                         │
+     │ Grain: one row per subject_id (7 rows). Table.                          │
+     │                                                                         │
+     │ - Import CTEs: stg_de_raw__course_hierarchy and                         │
+     │   ref('atom_subject_ks2_paper').                                        │
+     │ - subjects: group by subject_id, subject_name with count(distinct       │
+     │   question_id) as n_questions and count(distinct topic_id) as n_topics. │
+     │   The 1:1 id↔name match is verified in profiling, and a test guards     │
+     │   it.                                                                   │
+     │ - final: left join the seed on subject_name. Columns:                   │
+     │   - subject_id, subject_name                                            │
+     │   - is_scoreable, ks2_subject_code, is_proxy_paper, mapping_rationale   │
+     │   - n_questions, n_topics                                               │
+     │                                                                         │
+     │ Tests (_marts__models.yml):                                             │
+     │ - subject_id: unique, not_null.                                         │
+     │ - subject_name: unique, not_null.                                       │
+     │ - relationships from subject_name to the seed at error severity. A new  │
+     │   Atom subject then fails the build until someone decides its KS2       │
+     │   mapping, rather than it silently going unscored.                      │
+     │ - is_scoreable: not_null. This holds as long as the relationship test   │
+     │   passes.                                                               │
+     │                                                                         │
+     │ 3. models/marts/dim_pupils.sql (new)                                    │
+     │                                                                         │
+     │ Grain: one row per pupil_id (242 rows), every pupil including inactive  │
+     │ ones. Table, type-1 (current state).                                    │
+     │                                                                         │
+     │ - Import CTEs: stg_de_raw__pupils and stg_de_raw__assessment_sittings.  │
+     │ - Activity comes from sittings only, not responses. Sittings are small  │
+     │   and grow slowly. Aggregating the 100m+ row responses table in a       │
+     │   full-rebuild dim on every run would break the scale rule.             │
+     │   Response-level evidence (and the 17 pupils with sittings but no       │
+     │   responses) shows up in the daily fact as has_evidence = false.        │
+     │ - sitting_activity: per pupil, over non-deleted sittings:               │
+     │   - n_sittings                                                          │
+     │   - first_sitting_at and last_sitting_at, using coalesce(started_at,    │
+     │     finished_at) because started_at is null for 12 sittings (DQ #7)     │
+     │ - latest_year_group: the most recent sitting with a valid year group    │
+     │   (1–13), found with qualify row_number() over (partition by pupil_id   │
+     │   order by coalesce(started_at, finished_at) desc, session_id desc) =   │
+     │   1. The 14s and 15s (DQ #6) are skipped, so one bad value can't become │
+     │   the pupil's year group.                                               │
+     │ - final: pupils left join activity. Columns:                            │
+     │   - pupil_id, is_deleted                                                │
+     │   - has_sittings (coalesce(n_sittings, 0) > 0), n_sittings              │
+     │   - first_sitting_at, last_sitting_at                                   │
+     │   - latest_year_group, latest_year_group_at (the sitting time it came   │
+     │     from, so consumers can see how stale it is)                         │
+     │                                                                         │
+     │ Point-in-time note, for the model docs and README: latest_year_group    │
+     │ and the activity columns are as of the latest build. They are for       │
+     │ display and filtering only. Point-in-time logic must use                │
+     │ year_group_at_sitting on the fact. pupils has no timestamps, so changes │
+     │ to is_deleted can't be dated. A dbt snapshot of pupils goes under       │
+     │ "What I'd do next".                                                     │
+     │                                                                         │
+     │ Tests:                                                                  │
+     │ - pupil_id: unique, not_null.                                           │
+     │ - dbt_utils.equal_rowcount against stg_de_raw__pupils, so no pupil is   │
+     │   dropped.                                                              │
+     │ - has_sittings and is_deleted: not_null.                                │
+     │ - expression_is_true: has_sittings = (n_sittings > 0) and               │
+     │   first_sitting_at <= last_sitting_at.                                  │
+     │ - latest_year_group: accepted_range 1–13.                               │
+     │                                                                         │
+     │ 4. Docs                                                                 │
+     │                                                                         │
+     │ - models/marts/_marts__models.yml (new): descriptions for both models   │
+     │   and every column, plus the tests above.                               │
+     │ - models/marts/.gitkeep: remove.                                        │
+     │ - README:                                                               │
+     │   - Two rows in the Models table.                                       │
+     │   - A short "Why only these dims" paragraph: no session-type dim        │
+     │     (degenerate attribute on the fact); dim_questions deferred to "What │
+     │     I'd do next"; the dims aren't copied to app_, and their attributes  │
+     │     get denormalised onto the score table instead.                      │
+     │   - DQ #12 handling changes from "proposal" to "done in dim_pupils".    │
+     │   - Add the pupils snapshot to "What I'd do next".                      │
+     │                                                                         │
+     │ SQL style follows int_responses_enriched.sql: import CTEs, then logic,  │
+     │ then final; explicit column lists; lowercase.                           │
+     │                                                                         │
+     │ Verification                                                            │
+     │                                                                         │
+     │ 1. uv run dbt build -s atom_subject_ks2_paper+ dim_pupils dim_subjects: │
+     │    all models and tests pass. Report the test counts.                   │
+     │ 2. uv run sqlfluff lint models/marts/.                                  │
+     │ 3. Optional, needs your approval (aggregate-only): one bq query         │
+     │    returning only count(*), countif(has_sittings) and                   │
+     │    countif(latest_year_group is null) from dim_pupils. Expected: 242 /  │
+     │    181 / 61 or more. Plus count(*) and countif(is_scoreable) from       │
+     │    dim_subjects. Expected: 7 / 5.                                       │
+     │ 4. Commit in steps (seed, then dim_subjects, then dim_pupils, then      │
+     │    docs), push, and open the PR with gh pr create --base main. Don't    │
+     │    merge.                                                               │
+     ╰─────────────────────────────────────────────────────────────────────────╯
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Main has moved a lot since the plan was written. The seed, a daily
+  intermediate and a SATs score fact have all been merged. I'll fast-forward and
+  re-read them.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Main is at ad7e39a, and three changes since the plan was written affect it:
+  the mapping seed is merged with English as a proxy, so that step drops out;
+  the SATs score fact is merged and joins the seed directly; and entrance exams
+  mostly sit under Year 11, 14 or 15, so I'm changing the latest-year-group
+  rule. Updating the plan now. · summary
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/plan-the-dim-pupils-and-mossy-noodle.md · 
+     /plan to edit
+     Plan: dim_pupils and dim_subjects
+
+     Rebased on main @ ad7e39a (PR #10: int_pupil_subject_daily, 
+     fct_pupil_subject_sats_score_daily, seed atom_subject_ks2_paper).
+
+     Context
+
+     The planned app table (README "What I'd do next", line ~368) is one row per
+     pupil × scoreable subject × window, including pupils with no evidence (DQ
+     #12: 61 of 242 pupils have no activity). The README says it is built from
+     "the pupil dimension crossed with atom_subject_ks2_paper". Neither
+     dimension exists yet, and fct_pupil_subject_sats_score_daily has rows only
+     for pupil-subject-days that have evidence. This PR builds the two
+     dimensions that spine needs.
+
+     Out of scope: the app table, and any change to the fact's scoring logic. No
+     session-type dim, because it's a degenerate attribute on the fact. The
+     README will say so.
+
+     Already done on main, so not in this PR: the mapping seed
+     atom_subject_ks2_paper (subject_name, ks2_subject_code, is_proxy_paper;
+     English → reading is a proxy). It is tested, including a subject_name
+     relationship to the course hierarchy.
+
+     Branch
+
+     git worktree add ../atom-senior-de-feat-dim-pupils-subjects -b 
+     feat/dim-pupils-subjects main, then uv sync, uv run dbt deps, and copy
+     .env.
+
+     1. models/marts/dim_subjects.sql (new)
+
+     Grain: one row per subject_id (7 rows). Table.
+
+     - Import CTEs: stg_de_raw__course_hierarchy and
+       ref('atom_subject_ks2_paper').
+     - subjects: group by subject_id, subject_name, with count(distinct 
+       question_id) as n_questions, count(distinct topic_id) as n_topics and
+       count(distinct subtopic_id) as n_subtopics.
+     - final: left join the seed on subject_name. Columns:
+       - subject_id, subject_name
+       - ks2_subject_code, is_proxy_paper
+       - is_scoreable (ks2_subject_code is not null)
+       - n_questions, n_topics, n_subtopics
+
+       A left join, so an unmapped subject still appears in the dim.
+
+     Tests:
+     - subject_id: unique, not_null.
+     - subject_name: unique, not_null. Together with the subject_id tests, this
+       guards the 1:1 id↔name match the seed's key relies on.
+     - subject_name relationship to atom_subject_ks2_paper at error severity.
+       The seed already tests seed → hierarchy. This adds hierarchy → seed, so a
+       new Atom subject fails the build until someone decides its KS2 paper,
+       rather than quietly going unscored.
+     - ks2_subject_code relationship to ks2_scaled_score_tests.subject_code.
+     - is_scoreable: not_null.
+
+     2. models/marts/dim_pupils.sql (new)
+
+     Grain: one row per pupil_id (242 rows), every pupil including inactive
+     ones. Table, type-1 (current state).
+
+     - Import CTEs: stg_de_raw__pupils and stg_de_raw__assessment_sittings,
+       excluding deleted sittings (not coalesce(is_deleted, false)).
+     - Activity comes from sittings, not responses or the daily intermediate.
+       Sittings are small and grow slowly. A full-rebuild dim that aggregates
+       the response-scale tables on every run would break the scale rule.
+       Response evidence lives in the fact.
+     - sitting_activity: per pupil:
+       - n_sittings
+       - first_sitting_at and last_sitting_at, using coalesce(started_at, 
+         finished_at) because started_at is null for 12 sittings (DQ #7)
+     - latest_year_group: taken from the most recent sitting that is not an 
+       entrance exam and has a year group of 1–13, with qualify row_number() 
+       over (partition by pupil_id order by coalesce(started_at, finished_at) 
+       desc, session_id desc) = 1. Why:
+       - 25 of the 26 entrance-exam sittings are recorded as Year 11, 14 or 15
+         (DQ #6, #14). They are also the latest sittings for the 6 pupils who
+         sat them, in Sep 2026. Without this rule, those pupils would show as
+         Year 11.
+       - Years 14 and 15 aren't UK year groups.
+
+       latest_year_group_at is also kept: the time of the sitting the year group
+       came from, so consumers can see how stale it is.
+     - final: pupils left join activity. Columns:
+       - pupil_id, is_deleted
+       - has_sittings (coalesce(n_sittings, 0) > 0), n_sittings (coalesced to 0)
+       - first_sitting_at, last_sitting_at
+       - latest_year_group, latest_year_group_at
+
+     Point-in-time note, for the model docs and README: these attributes are as
+     of the latest build, for display and filtering only. Scoring and
+     point-in-time logic use year_group_at_sitting, which the fact already
+     filters on. pupils has no timestamps, so changes to is_deleted can't be
+     dated. A dbt snapshot goes under "What I'd do next".
+
+     Tests:
+     - pupil_id: unique, not_null.
+     - dbt_utils.equal_rowcount against stg_de_raw__pupils, so no pupil is
+       dropped.
+     - is_deleted, has_sittings and n_sittings: not_null.
+     - expression_is_true: has_sittings = (n_sittings > 0) and first_sitting_at 
+       <= last_sitting_at.
+     - latest_year_group: accepted_range 1–13.
+
+     3. Wire the existing fact to the dims (YAML only)
+
+     In models/marts/_marts__models.yml, fct_pupil_subject_sats_score_daily:
+     - The pupil_id relationship moves from stg_de_raw__pupils to dim_pupils.
+     - Add a subject_id relationship to dim_subjects.
+
+     No SQL change to the fact. It keeps joining the seed directly, so its
+     tested logic is untouched. Whether it should read dim_subjects instead is
+     noted as a follow-up.
+
+     4. Docs
+
+     - models/marts/_marts__models.yml: add both models, with descriptions for
+       every column, plus the tests above.
+     - README:
+       - Two rows in the Models table.
+       - A short "Dimensions" paragraph: why only these two; no session-type
+         dim; dim_questions deferred; dims aren't copied into app_, and their
+         attributes are denormalised onto the score table.
+       - §5 and the "App table" bullets: name dim_pupils and dim_subjects as the
+         spine.
+       - DQ #12 handling: "listed in dim_pupils (has_sittings = false)".
+       - Assumptions: the entrance-exam exclusion for latest_year_group.
+       - "What I'd do next": add the pupils snapshot.
+
+     SQL style follows the existing marts: import CTEs, then logic, then final;
+     explicit column lists; lowercase.
+
+     Verification
+
+     1. uv run dbt build -s dim_pupils dim_subjects 
+        fct_pupil_subject_sats_score_daily: all models and tests pass, including
+        the re-pointed fact relationships. Report the test counts.
+     2. uv run sqlfluff lint models/marts/.
+     3. Needs your approval: one aggregate-only bq query that returns:
+        - From dim_pupils: count(*), countif(has_sittings),
+          countif(latest_year_group is null), and a frequency count of
+          latest_year_group, which is low-cardinality. Expected: 242 total and
+          181 with sittings.
+        - From dim_subjects: count(*) and countif(is_scoreable). Expected: 7
+          and 5.
+     4. Commit in steps (dim_subjects, then dim_pupils, then the fact YAML and
+        docs), push, and open the PR with gh pr create --base main. Don't merge.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ There's already a feat/app-sats-score worktree on the same commit, which may
+  be parallel work. I'll check it doesn't overlap with this branch before
+  writing anything.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The feat/app-sats-score worktree only has models/app/.gitkeep deleted, so it
+  doesn't overlap with this branch. Writing the models now.
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-dim-pupils-subjects
+       /models/marts/dim_subjects.sql)
+  ⎿  Wrote 73 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -dim-pupils-subjects/models/marts/dim_subjects.sql
+       1 {#-
+       2     One row per Atom subject, with the KS2 paper it is scaled ag
+         ainst.
+       3 
+       4     Subjects come from the course hierarchy (1:1 subject_id ↔ su
+         bject_name, tested). The KS2
+       5     mapping comes from the hand-maintained seed atom_subject_ks2
+         _paper, joined on subject_name.
+       6     Left join: a subject missing from the seed still appears her
+         e, and the relationship test
+     … +67 lines (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-dim-pupils-subjects
+       /models/marts/dim_pupils.sql)
+  ⎿  Wrote 97 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -dim-pupils-subjects/models/marts/dim_pupils.sql
+      1 {#-
+      2     One row per pupil: every pupil in de_raw.pupils, including th
+        ose with no activity (DQ #12).
+      3 
+      4     Type-1 (current state): the activity and year-group columns a
+        re as of the latest build and
+      5     are for display and filtering. Point-in-time logic uses year_
+        group_at_sitting on the facts.
+      6 
+      7     Activity comes from sittings only, which are small and grow s
+     … +91 lines (~2 KB) (ctrl+o to expand)
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-feat-dim-pupils-subject
+        s/models/marts/_marts__models.yml)
+  ⎿  Added 5 lines, removed 1 line
+      61            - not_null
+      62            - relationships:
+      63                arguments:
+      64 -                to: ref('stg_de_raw__pupils')                  
+      64 +                to: ref('dim_pupils')                          
+      65                  field: pupil_id
+      66        - name: subject_id
+      67          description: Atom subject, from the course hierarchy. C
+          luster key.
+      68          data_tests:
+      69            - not_null
+      70 +          - relationships:                                     
+      71 +              arguments:                                       
+      72 +                to: ref('dim_subjects')                        
+      73 +                field: subject_id                              
+      74        - name: subject_name
+      75          description: Human-readable Atom subject name (1:1 with
+           `subject_id`).
+      76          data_tests:
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-feat-dim-pupils-subject
+        s/models/marts/_marts__models.yml)
+  ⎿  Added 111 lines
+      157          data_tests:
+      158            - not_null
+      159 
+      160 +  - name: dim_pupils                                          
+      161 +    description: >                                            
+      162 +      One row per pupil: every pupil in `de_raw.pupils`, inclu
+          +ding the 61 with no activity                                  
+      163 +      (DQ #12), so "every pupil" can be covered by crossing th
+          +is with `dim_subjects`.                                       
+      164 +                                                              
+      165 +                                                              
+      166 +      **Type-1 (current state).** The activity and year-group 
+          +columns are as of the latest                                  
+      167 +      build, for display and filtering only. Point-in-time and
+          + scoring logic use                                            
+      168 +      `year_group_at_sitting` on the facts. `pupils` has no ti
+          +mestamps, so changes to                                       
+      169 +      `is_deleted` can't be dated (a snapshot is a follow-up).
+      170 +                                                              
+      171 +                                                              
+      172 +      **From sittings only.** Activity is summarised from `ass
+          +essment_sittings` (small, slow                                
+      173 +      growing), not responses, so the full rebuild stays cheap
+          + as responses grow. Deleted                                   
+      174 +      sittings are ignored. Response-level evidence lives in `
+          +fct_pupil_subject_sats_score_daily`.                          
+      175 +    data_tests:                                               
+      176 +      - dbt_utils.equal_rowcount:                             
+      177 +          arguments:                                          
+      178 +            compare_model: ref('stg_de_raw__pupils')          
+      179 +      - dbt_utils.expression_is_true:                         
+      180 +          arguments:                                          
+      181 +            expression: "has_sittings = (n_sittings > 0)"     
+      182 +      - dbt_utils.expression_is_true:                         
+      183 +          arguments:                                          
+      184 +            expression: "first_sitting_at <= last_sitting_at" 
+      185 +          config:                                             
+      186 +            where: "has_sittings"                             
+      187 +    columns:                                                  
+      188 +      - name: pupil_id                                        
+      189 +        description: Primary key.                             
+      190 +        data_tests:                                           
+      191 +          - unique                                            
+      192 +          - not_null                                          
+      193 +      - name: is_deleted                                      
+      194 +        description: Soft-delete flag from `pupils`. Not filte
+          +red here; consumers decide.                                   
+      195 +        data_tests:                                           
+      196 +          - not_null                                          
+      197 +      - name: has_sittings                                    
+      198 +        description: True if the pupil has at least one non-de
+          +leted sitting. False for pupils with no activity (DQ #12).    
+      199 +        data_tests:                                           
+      200 +          - not_null                                          
+      201 +      - name: n_sittings                                      
+      202 +        description: Number of non-deleted sittings. 0 when th
+          +ere are none.                                                 
+      203 +        data_tests:                                           
+      204 +          - not_null                                          
+      205 +      - name: first_sitting_at                                
+      206 +        description: Time of the pupil's earliest sitting (`co
+          +alesce(started_at, finished_at)`, DQ #7). Null if no sittings.
+      207 +      - name: last_sitting_at                                 
+      208 +        description: Time of the pupil's most recent sitting (
+          +`coalesce(started_at, finished_at)`). Null if no sittings.    
+      209 +      - name: latest_year_group                               
+      210 +        description: >                                        
+      211 +          Year group at the pupil's most recent sitting that i
+          +s not an entrance exam and has a UK                           
+      212 +          year group (1–13). Entrance exams are skipped becaus
+          +e they are mostly recorded as Year                            
+      213 +          11, 14 or 15 (DQ #6, #14). Current state only: not f
+          +or point-in-time logic. Null if no                            
+      214 +          such sitting.                                       
+      215 +        data_tests:                                           
+      216 +          - dbt_utils.accepted_range:                         
+      217 +              arguments:                                      
+      218 +                min_value: 1                                  
+      219 +                max_value: 13                                 
+      220 +      - name: latest_year_group_at                            
+      221 +        description: Time of the sitting `latest_year_group` w
+          +as taken from, so consumers can see how stale it is.          
+      222 +                                                              
+      223 +  - name: dim_subjects                                        
+      224 +    description: >                                            
+      225 +      One row per Atom subject, from the course hierarchy, wit
+          +h the KS2 paper whose GOV.UK                                  
+      226 +      conversion table scales it (seed `atom_subject_ks2_paper
+          +`). Crossed with `dim_pupils`                                 
+      227 +      (`where is_scoreable`) it gives the pupil × subject spin
+          +e for "every pupil, in every                                  
+      228 +      subject". The relationship test on `subject_name` fails 
+          +the build if a new Atom subject                               
+      229 +      appears without a mapping, so it can't silently go unsco
+          +red.                                                          
+      230 +    columns:                                                  
+      231 +      - name: subject_id                                      
+      232 +        description: Primary key. Atom subject id from the cou
+          +rse hierarchy.                                                
+      233 +        data_tests:                                           
+      234 +          - unique                                            
+      235 +          - not_null                                          
+      236 +      - name: subject_name                                    
+      237 +        description: Human-readable subject name. 1:1 with `su
+          +bject_id`; the key the mapping seed joins on.                 
+      238 +        data_tests:                                           
+      239 +          - unique                                            
+      240 +          - not_null                                          
+      241 +          - relationships:                                    
+      242 +              arguments:                                      
+      243 +                to: ref('atom_subject_ks2_paper')             
+      244 +                field: subject_name                           
+      245 +      - name: ks2_subject_code                                
+      246 +        description: KS2 test used for scaling (`gps`, `readin
+          +g` or `maths`). Null when the subject isn't scored (Wellbeing,
+          + Screeners).                                                  
+      247 +        data_tests:                                           
+      248 +          - relationships:                                    
+      249 +              arguments:                                      
+      250 +                to: ref('ks2_scaled_score_tests')             
+      251 +                field: subject_code                           
+      252 +      - name: is_proxy_paper                                  
+      253 +        description: True when the KS2 test stands in for a su
+          +bject without its own test (all scored subjects but Maths). Nu
+          +ll when not scored.                                           
+      254 +      - name: is_scoreable                                    
+      255 +        description: True when the subject has a KS2 paper (`k
+          +s2_subject_code is not null`) and so gets a SATs score.       
+      256 +        data_tests:                                           
+      257 +          - not_null                                          
+      258 +      - name: n_questions                                     
+      259 +        description: Questions in the subject in the course hi
+          +erarchy.                                                      
+      260 +        data_tests:                                           
+      261 +          - not_null                                          
+      262 +      - name: n_topics                                        
+      263 +        description: Distinct topics in the subject.          
+      264 +        data_tests:                                           
+      265 +          - not_null                                          
+      266 +      - name: n_subtopics                                     
+      267 +        description: Distinct subtopics in the subject.       
+      268 +        data_tests:                                           
+      269 +          - not_null                                          
+      270 +                                                              
+      271  unit_tests:
+      272    # Synthetic rows only.
+      273    - name: test_fct_sats_score_window_boundaries
+
+⏺ I'll add a small unit test for the year-group rule, since that's where the
+  judgement call is.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All 62 passed. Now lint.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Lint is clean. Committing the models, then the README.
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Now the README edits.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Everything is committed. The last check needs your approval: an aggregate-only
+  query that returns just counts and how often each year group (1–13) occurs,
+  with no IDs, names or row-level values. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The count checks out: 242 pupils, 181 with sittings, 7 subjects, 5 scoreable,
+  and the 67 without a year group are accounted for. I'm pushing the branch and
+  opening the PR now. · summary
+
+  Created PR #12 (ctrl+o to expand)
+
+⏺ I've opened PR #12 with dim_pupils and dim_subjects:
+  https://github.com/henryn218/atom-senior-de/pull/12. All 62 models and tests
+  in the build passed, lint is clean, and I haven't merged it.
+
+  Before writing the plan I pulled the latest main and checked it against what
+  had changed:
+  - Mapping seed: atom_subject_ks2_paper was already on main, with English →
+    reading marked as a proxy. So dim_subjects uses that seed rather than
+    creating it, and the English question is settled.
+  - Year group: the new entrance-exam finding (DQ #14) changed one rule. Most
+    entrance exams are recorded as Year 11, 14 or 15, and they're the latest
+    sitting for the 6 pupils who sat them. So latest_year_group skips entrance
+    exams; otherwise those pupils would show as Year 11.
+  - Score fact: only its tests changed. Its pupil and subject checks now point
+    at the two dims; its SQL is untouched.
+
+  What the two tables contain:
+  - dim_subjects: 7 subjects, 5 of them scored. The build fails if Atom adds a
+    subject that has no KS2 paper assigned.
+  - dim_pupils: all 242 pupils, 181 of whom have sittings. 67 have no year
+    group: 61 never sat anything, and 6 only sat entrance exams. Every year
+    group that is set is between 1 and 6.
+
+  These are from the counts-only query you approved; no pupil rows were
+  returned. I also added a unit test for the year-group rule and updated the
+  README (models table, why there are only two dims, the year-group decision,
+  next steps).
+
+  Watch for: there's another worktree, feat/app-sats-score, on the same commit,
+  with only models/app/.gitkeep deleted. When the app table is built there, it
+  should rebase onto this branch once it's merged, so it can use the dims.
+
+✻ Baked for 5m 14s · done 0:16
+
+※ recap: You're building SATs scores per pupil and subject. I've opened PR #12 adding the pupil and subject dimensions, and all 62 models and tests passed. Next: review and merge it, then rebase the app-table branch onto it. (turn off recaps in /config)

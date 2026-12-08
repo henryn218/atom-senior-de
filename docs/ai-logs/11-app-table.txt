@@ -1,0 +1,332 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ create a narrow table for use in the web app. It should be suitable to go     
+  into a postgres database that serves a web application displaying the scaled  
+  scores for a given pupil. include only columns that such an app is likely to  
+  require, built from the fact table. make sure to pull the latest main prior   
+  to working on this task.                                                      
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ Answered Claude's questions:
+  ⎿  · What grain should the app table have? The fact table is pupil × subject ×
+     score_date × window (one row per day with answers, for 3 windows). → 
+     Latest score only (Recommended)
+     · Which trailing windows should the app table carry? → Headline window only
+     (Recommended)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/create-a-narrow-table-purrfect-crystal.md · 
+     /plan to edit
+     Plan: app_pupil_subject_sats_score, a narrow app table of latest SATs 
+     scores
+
+     Context
+
+     The web app needs to show a pupil's projected KS2 scaled score in each
+     subject. The mart
+     fct_pupil_subject_sats_score_daily (merged in PR #10) is wide and
+     historical: pupil × subject ×
+     score_date × window, with method columns (raw marks, conversion year,
+     window bounds). The app
+     needs a small, flat, Postgres-friendly lookup instead. The README's "What
+     I'd do next" already
+     names app_pupil_subject_sats_score; this builds a narrowed version of it.
+
+     Decisions (confirmed with user):
+     - Grain: one row per pupil × subject, the score as of the pupil's latest
+       score_date in that subject.
+     - Window: headline window only (is_default_window, i.e. past_year). No
+       window column.
+     - Source: only the fact table (app layer reads marts only). Pupils/subjects
+       with no eligible
+       evidence have no row; the app shows "no score yet" for a missing row.
+       (The README's earlier idea of
+       crossing a pupil dimension with the subject seed is out of scope: no
+       dim_pupils mart exists.)
+
+     Setup (git)
+
+     1. Pull latest main: git -C <main checkout> pull --ff-only (if
+        protect_main.py blocks it, git fetch
+        is already done and the worktree is cut from origin/main, which is at
+        ad7e39a, PR #10).
+     2. git worktree add ../atom-senior-de-feat-app-sats-score -b 
+        feat/app-sats-score origin/main
+     3. In the worktree: copy .env from main checkout, uv sync, uv run dbt deps.
+
+     Files
+
+     - New models/app/app_pupil_subject_sats_score.sql (remove
+       models/app/.gitkeep)
+     - New models/app/_app__models.yml
+     - Edit README.md: Architecture/Models section (add the app table), replace
+       the
+       "App table of latest scores" bullet in "What I'd do next" with the
+       remaining follow-ups
+       (pupils with no evidence as explicit rows; aged-out headline windows;
+       score history table for trends).
+
+     Model SQL (app_pupil_subject_sats_score.sql)
+
+     Config inherited from dbt_project.yml (app: → table, contract enforced).
+     Style: import CTE → logical CTE → final, explicit columns.
+
+     with
+
+     sats_scores as (
+         select pupil_id, subject_id, subject_name, score_date, scaled_score,
+                is_below_test_standard, is_low_evidence, is_proxy_paper
+         from {{ ref('fct_pupil_subject_sats_score_daily') }}
+         where is_default_window
+     ),
+
+     latest_scores as (
+         select *
+         from sats_scores
+         -- (pupil, subject, score_date) is unique for one window, so no 
+     tie-break is needed.
+         qualify row_number() over (partition by pupil_id, subject_id order by
+     score_date desc) = 1
+     ),
+
+     final as (
+         select
+             {{ dbt_utils.generate_surrogate_key(['pupil_id', 'subject_id']) }}
+     as pupil_subject_sats_score_id,
+             pupil_id, subject_id, subject_name, scaled_score, score_date,
+             is_below_test_standard, is_low_evidence, is_proxy_paper
+         from latest_scores
+     )
+
+     select <explicit column list> from final
+
+     Columns (contract types → Postgres types)
+
+     column: pupil_subject_sats_score_id
+     BQ type: string
+     Postgres: text, PK
+     why the app needs it: stable key: hash of pupil + subject, unchanged as
+       the score moves on, so the DB load can upsert on it
+     ────────────────────────────────────────
+     column: pupil_id
+     BQ type: string
+     Postgres: text
+     why the app needs it: lookup key ("scores for this pupil"); index in
+       Postgres
+     ────────────────────────────────────────
+     column: subject_id
+     BQ type: string
+     Postgres: text
+     why the app needs it: stable subject key
+     ────────────────────────────────────────
+     column: subject_name
+     BQ type: string
+     Postgres: text
+     why the app needs it: display label
+     ────────────────────────────────────────
+     column: scaled_score
+     BQ type: int64
+     Postgres: integer
+     why the app needs it: the score, 80–120
+     ────────────────────────────────────────
+     column: score_date
+     BQ type: date
+     Postgres: date
+     why the app needs it: "as of" date to show next to the score
+     ────────────────────────────────────────
+     column: is_below_test_standard
+     BQ type: bool
+     Postgres: boolean
+     why the app needs it: show "below test standard" instead of a literal
+       80
+     ────────────────────────────────────────
+     column: is_low_evidence
+     BQ type: bool
+     Postgres: boolean
+     why the app needs it: caveat: based on few questions
+     ────────────────────────────────────────
+     column: is_proxy_paper
+     BQ type: bool
+     Postgres: boolean
+     why the app needs it: caveat: not like-for-like with a real KS2 test
+       (non-maths)
+
+     Left out on purpose (stay in the fact for analysts): window fields,
+     n_answered/n_correct/pct_correct,
+     ks2_subject_code, max_raw_score, equivalent_raw_mark,
+     conversion_table_year. No floats, numerics, nested or repeated fields.
+
+     YAML (_app__models.yml)
+
+     - Model description: purpose, grain, headline window only, missing row = no
+       eligible evidence, the score
+       is as of score_date (a pupil inactive for a while shows an older score,
+       not a recomputed one),
+       Postgres type mapping, and that it is fully rebuilt each run (it reads
+       only the default-window rows of
+       the fact, which is pupil-subject-day grain, far smaller than responses;
+       no app-layer scan of raw data).
+     - contract: {enforced: true} (inherited) with data_type on every column;
+       constraints:
+       not_null on every column, primary_key on pupil_subject_sats_score_id
+       (unenforced on BigQuery,
+       carried into the Postgres DDL).
+     - Tests: PK unique + not_null; dbt_utils.unique_combination_of_columns on
+       (pupil_id, subject_id);
+       relationships pupil_id → stg_de_raw__pupils (same as the fact);
+       dbt_utils.accepted_range 80–120
+       on scaled_score; expression_is_true: not is_below_test_standard or 
+       scaled_score = 80.
+     - Unit test test_app_sats_score_latest_default_window (synthetic rows,
+       given the fact): one
+       pupil-subject with two score dates × two windows, plus a second subject →
+       expect only the latest
+       score_date's default-window row per subject.
+
+     Verification
+
+     1. uv run dbt build -s +app_pupil_subject_sats_score (unit test, contract,
+        data tests all pass; report counts).
+     2. uv run sqlfluff lint models/app/.
+     3. Optional, with user approval (aggregate only): compare count(*) of the
+        app table with
+        count(distinct concat(pupil_id, '|', subject_id)) from the fact where
+        is_default_window.
+     4. Commit in steps (model + yml; README), push, gh pr create --base main
+        with what/why/decisions/verification/follow-ups. Do not merge.
+
+  Listed 1 directory, ran 2 shell commands (ctrl+o to expand)
+
+⏺ Now the model and YAML.
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-app-sats-score/mode
+       ls/app/app_pupil_subject_sats_score.sql)
+  ⎿  Wrote 66 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -app-sats-score/models/app/app_pupil_subject_sats_score.sql
+       1 {#-
+       2     Latest projected KS2 SATs scaled score per pupil and subject
+         , for the web app.
+       3 
+       4     Grain: pupil × subject. The headline window only (is_default
+         _window, past_year), as of
+       5     the latest score_date the pupil has in that subject. A narro
+         w, flat copy of
+       6     fct_pupil_subject_sats_score_daily for the production (Postg
+         res) database: the method
+     … +60 lines (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-app-sats-score/mode
+       ls/app/_app__models.yml)
+  ⎿  Wrote 138 lines to ~/workspace/github.com/henryn218/atom-senior-de-fea
+     t-app-sats-score/models/app/_app__models.yml
+      1 version: 2
+      2 
+      3 models:
+      4   - name: app_pupil_subject_sats_score
+      5     description: >
+      6       The pupil's current projected KS2 SATs scaled score (80–120
+        ) in each subject, for the
+      7       web app's pupil scores page. A narrow copy of `fct_pupil_su
+        bject_sats_score_daily`,
+      8       shaped for the production Postgres database.
+     … +130 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-feat-app-sats-score/mod
+        els/app/_app__models.yml)
+  ⎿  Added 1 line, removed 1 line
+      89                  min_value: 80
+      90                  max_value: 120
+      91        - name: score_date
+      92 -        description: UTC day the score is as of (end of day): t
+         -he pupil's latest day of eligible answers in the subject.      
+      92 +        description: UTC day the score is as of (end of day), t
+         +he pupil's latest day of eligible answers in the subject.      
+      93          data_type: date
+      94          constraints:
+      95            - type: not_null
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Build passes (138 pass, 3 known staging warnings), lint clean. Now the README.
+
+  Created PR #11, ran 1 shell command (ctrl+o to expand)
+
+⏺ I've added app_pupil_subject_sats_score, a narrow app table built from the
+  fact table, and opened PR #11:
+  https://github.com/henryn218/atom-senior-de/pull/11. It builds and all its
+  tests pass. I pulled the latest main first and worked on a separate worktree
+  and branch, feat/app-sats-score.
+
+  What the table holds: one row per pupil × subject. It takes the latest
+  score_date from the headline past_year window only, as you chose. Columns:
+
+  Column: pupil_subject_sats_score_id
+  Type → Postgres: string → text, primary key
+  Why the app needs it: A hash of pupil + subject. It stays the same when the
+    score changes, so the load into Postgres can update rows in place.
+  ────────────────────────────────────────
+  Column: pupil_id
+  Type → Postgres: string → text
+  Why the app needs it: The lookup key: index it in Postgres.
+  ────────────────────────────────────────
+  Column: subject_id, subject_name
+  Type → Postgres: string → text
+  Why the app needs it: Subject key and display label.
+  ────────────────────────────────────────
+  Column: scaled_score
+  Type → Postgres: int64 → integer
+  Why the app needs it: The 80–120 score.
+  ────────────────────────────────────────
+  Column: score_date
+  Type → Postgres: date → date
+  Why the app needs it: The date to show next to the score.
+  ────────────────────────────────────────
+  Column: is_below_test_standard, is_low_evidence, is_proxy_paper
+  Type → Postgres: bool → boolean
+  Why the app needs it: They change how the score is shown: "below standard"
+    instead of 80, "provisional", or "indicative only".
+
+  Answer counts, percent correct, raw marks, window dates and the
+  conversion-table year stay in the fact table. Every column has a not-null
+  constraint. The primary key is declared, but BigQuery doesn't enforce it (dbt
+  prints a warning), so a uniqueness test does that job instead.
+
+  Verification:
+  - dbt build -s +app_pupil_subject_sats_score: 138 passed, 3 warnings, 0
+    errors. The warnings are the existing data-quality tests on the staging
+    models.
+  - A unit test confirms only the latest day's headline-window row is kept for
+    each pupil and subject.
+  - Data tests check: the primary key is unique and not null, one row per pupil
+    and subject, scores fall in 80–120, and "below standard" always means a
+    score of 80.
+  - sqlfluff is clean.
+
+  I skipped the optional check comparing row counts against the fact table,
+  because it would need your approval to run a query. The tests above already
+  cover one row per pupil and subject.
+
+  Limitations (listed as follow-ups in the README and PR):
+  - Pupils with no eligible answers in a subject have no row, so the app should
+    show "no score yet" when a row is missing.
+  - A pupil who stops answering keeps their last score however old it is, which
+    is why score_date is in the table.
+
+  The main checkout had no .env, so I copied it from the feat-fct-sats-scores
+  worktree.
+
+✻ Crunched for 4m 17s · done 0:13
+
+❯ /export                                                                       
+  ⎿  Conversation copied to clipboard
+
+※ recap: I've built a narrow app table, app_pupil_subject_sats_score, holding each pupil's latest SATs score per subject for the Postgres-backed web app, and opened PR #11 with all tests passing. Next, you review and merge the PR. (turn off recaps in /config)

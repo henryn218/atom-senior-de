@@ -1,0 +1,614 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ now build a fact table that calculates running sums over the daily table to   
+  give a score each day the pupil was active. This should implement hte scoring 
+  methodology as outlined in the readme. Note that each pupil will have         
+  multiple windows over which the score will be calculated. this should be      
+  included in a flag column with the window type stated.                        
+
+  Read 2 files, ran 4 shell commands (ctrl+o to expand)
+
+⏺ I've read the README methodology and the merged int_pupil_subject_daily. Local
+  main was behind origin/main, so I fetched. Before I write the plan, two
+  things need a decision from you.
+
+⏺ Answered Claude's questions:
+  ⎿  · The README says repeat answers to the same question in a sitting should 
+     count once (the latest answer; 2,411 extra rows, about 4% of responses). 
+     int_pupil_subject_daily counts every answer, so running sums over it can't 
+     deduplicate. How should the fact handle this? → Dedupe in daily 
+     (Recommended)
+     · Which days should get a score row? Note that a pupil active in maths on a
+     day still has a past-year English score that day. → Pupil-subject active 
+     days (Recommended)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/now-build-a-fact-immutable-shannon.md · 
+     /plan to edit
+     Plan: fct_pupil_subject_sats_score_daily: running-window SATs scores
+
+     Context
+
+     The README's "SATs scaling method" (Step 1) defines the score: pooled %
+     correct over trailing windows → equivalent raw mark on the proxy KS2 paper
+     → GOV.UK 2026 conversion. int_pupil_subject_daily (PR #8, merged) holds the
+     daily counts. This change adds the fact table: running sums over those
+     daily counts, giving each pupil a score in each window on every day they
+     were active in that subject.
+
+     Decisions made with the user:
+     - Dedupe in the daily model. The methodology counts one answer per
+       (session_id, question_id), the latest. int_pupil_subject_daily counts
+       every answer today (2,411 extra rows), so it changes to count only the
+       latest answer.
+     - Spine = pupil-subject active days. One row per pupil × subject ×
+       score_window on each day the pupil had eligible answers in that subject.
+
+     Local main is behind origin/main (PRs #7 and #8). Branch from origin/main.
+
+     Setup
+
+     git worktree add ../atom-senior-de-feat-fct-sats-scores -b 
+     feat/fct-sats-scores origin/main, then uv sync, uv run dbt deps, and copy
+     .env.
+
+     1. Dedupe in int_pupil_subject_daily (commit 1)
+
+     File: models/intermediate/int_pupil_subject_daily.sql (plus YAML, test,
+     README).
+
+     - In the responses CTE, add session_id, question_id, response_id,
+       answered_at and filter to believed rows as now. Add is_latest_answer = 
+       row_number() over (partition by session_id, question_id order by 
+       answered_at desc, response_id desc) = 1. Ranking happens after the
+       believed filter, so a superseded answer never wins.
+     - Counts: n_answered, n_attempted and n_correct count latest answers only.
+       A new n_responses counts every believed response (repeats included), so
+       the reconciliation still holds and the size of the repeats stays visible.
+     - The incremental window has to cover a whole sitting. A new answer can
+       make an answer from up to 47 days earlier no longer the latest (DQ #9),
+       so that earlier day has to be rewritten too. Add a var
+       sitting_lookback_days (default 60):
+       - Rewrite range: normal run [max(answered_date) − sitting_lookback_days, 
+         ∞). Backfill [start − L, end + L].
+       - Read range: the rewrite range widened by L on each side, so every
+         session touching a rewritten day is ranked on its full history. Output
+         is filtered back to the rewrite range.
+       - responses_lookback_days is no longer used here. It still drives
+         int_responses_enriched.
+     - Tests: update tests/assert_int_pupil_subject_daily_reconciles.sql so that
+       sum(n_responses) = believed count and sum(n_answered) = count(distinct 
+       session_id, question_id) of believed rows (still aggregate-only). Add
+       n_answered <= n_responses to the expression_is_true test. Add a unit
+       test: two answers to one question on different days, where only the later
+       one counts and the earlier day shows n_responses = 1, n_answered = 0 (so
+       n_answered > 0 in the expression test becomes n_responses > 0).
+
+     2. Subject → KS2 paper seed (commit 2)
+
+     seeds/atom_subject_ks2_paper.csv: subject_name, ks2_subject_code, 
+     is_proxy_paper, with all 7 subjects. Wellbeing and Screeners get a null
+     code, so the exclusion is explicit. Keyed on subject_name, which is 1:1
+     with subject_id (DQ profiling), so the seed doesn't need opaque IDs.
+     Document it in seeds/_seeds.yml: unique and not_null on subject_name,
+     accepted_values on the code, and a relationship test to
+     stg_de_raw__course_hierarchy.subject_name, so a renamed subject fails
+     loudly.
+
+     3. The fact: models/marts/fct_pupil_subject_sats_score_daily.sql (commit 3)
+
+     Grain: pupil × subject × score_date × score_window. PK
+     pupil_subject_score_id = surrogate key of the four. score_date = each day
+     the pupil had eligible answers in the subject. The score is "as of the end
+     of that day".
+
+     Vars (in dbt_project.yml):
+     sats_score_windows:
+       - {name: past_year,     days: 365, is_default: true}
+       - {name: past_6_months, days: 182, is_default: false}
+       - {name: past_3_months, days: 91,  is_default: false}
+     ks2_reference_year: 2026
+     sats_low_evidence_threshold: 20
+
+     CTEs:
+     1. daily: int_pupil_subject_daily filtered by the eligibility rules from
+        README §1: has_sitting; session_type = 'summative_assessment' and 
+        sitting_style != 'survey', or session_type in ('mock_session', 
+        'entrance_exam'); year_group_at_sitting between 1 and 6. Summed over the
+        context columns to pupil × subject × day. Bounded to the read range
+        when incremental.
+     2. subject_papers: inner join to the seed where ks2_subject_code is not 
+        null, which drops Wellbeing and Screeners.
+     3. windowed: a Jinja loop over sats_score_windows, union all, one block per
+        window:
+        sum(n_answered) over (partition by pupil_id, subject_id order by 
+        unix_date(answered_date) range between {{ days - 1 }} preceding and 
+        current row), and the same for n_correct. With daily grain this is the
+        README's (as_of − window_days, as_of]. A RANGE frame needs a literal
+        offset, which is why there is a loop instead of a join to a window
+        table. Each block carries score_window, window_days, is_default_window
+        as literals.
+     4. scored: pct_correct = safe_divide(n_correct, n_answered).
+        equivalent_raw_mark = cast(round(pct_correct * tests.max_raw_score) as 
+        int64). Left-join ks2_scaled_score_conversion on (ks2_reference_year,
+        ks2_subject_code, mark). scaled_score = coalesce(conv.scaled_score, 80).
+        is_below_test_standard = conv.scaled_score is null. is_low_evidence = 
+        n_answered < threshold.
+     5. final: explicit columns: keys, pupil_id, subject_id, subject_name,
+        score_date, score_window, window_days, is_default_window,
+        window_start_date, n_answered, n_correct, pct_correct, ks2_subject_code,
+        is_proxy_paper, conversion_table_year, max_raw_score,
+        equivalent_raw_mark, scaled_score, is_below_test_standard,
+        is_low_evidence.
+
+     Every row has evidence: the score_date's own answers fall in every window.
+     So there is no has_evidence column. Pupils with no evidence (DQ #12) are
+     covered by a later "latest score per pupil × subject" app table. That is
+     noted under "What I'd do next".
+
+     Materialisation: incremental insert_overwrite, partitioned daily on
+     score_date, clustered on pupil_id, subject_id, on_schema_change='fail'. No
+     history of its own (it is a pure function of the daily model and the vars),
+     so --full-refresh is safe.
+     - A changed daily day d changes scores on d … d + max_days − 1. Rewrite
+       range: normal run [max(score_date) − sitting_lookback_days, ∞), which
+       matches the daily model's rewrite. Backfill [start − L, end + L + 
+       max_days − 1].
+     - Read range for daily: the rewrite start minus max_days − 1, so every
+       running sum sees its full window. Rows are filtered back to the rewrite
+       range after the window functions run.
+     - max_days is computed in Jinja from the var.
+
+     YAML (models/marts/_marts__models.yml, new; remove models/marts/.gitkeep):
+     description, column docs, unique and not_null on the PK, a relationship
+     from pupil_id to stg_de_raw__pupils, accepted_values on score_window,
+     accepted_range 80–120 on scaled_score, expression_is_true for n_correct <= 
+     n_answered and n_answered > 0, and a singular test that exactly one default
+     window exists per pupil-subject-day.
+
+     Unit tests (synthetic rows, is_incremental: false):
+     - Window boundary: answers on day 0 and day 91. At day 91 the past_3_months
+       sum excludes day 0, while past_6_months includes it.
+     - Eligibility: survey, year 7 and no-sitting rows are excluded, and a
+       Wellbeing row gives no row.
+     - Conversion: a 0% → mark 0 → 80 with is_below_test_standard. Plus the
+       README worked example (44/55 maths → mark 88 → 108), using a two-row
+       conversion fixture.
+
+     4. README (commit 4)
+
+     - Models table: the new fact row and the updated daily row (dedupe,
+       n_responses, sitting_lookback_days).
+     - §7 "How it fits": built, not proposed. Change the status note on Step 1.
+     - Point-in-time and idempotency: the fact's rewrite and read ranges, the
+       forward reach of a backfill, and that score_date rows give the
+       point-in-time score for active days (for any other as_of, take the latest
+       score_date ≤ as_of and ignore windows whose start has passed, or
+       recompute from daily).
+     - DQ #1 decision updated: deduplicated in int_pupil_subject_daily.
+     - What I'd do next: an app table (latest score per pupil × every scoreable
+       subject, with no-evidence rows) and the static-partitions fix, which now
+       also applies to the fact.
+
+     Verification
+
+     1. uv run dbt build -s int_pupil_subject_daily+ atom_subject_ks2_paper: all
+        tests pass, including the unit tests and reconciliation.
+     2. Idempotency: run the build again and compare row counts with bq show
+        (metadata). Then run a full-range backfill (--vars 
+        '{backfill_start_date: "2025-11-10", backfill_end_date: "2026-09-16"}')
+        and check the counts are unchanged.
+     3. With approval, run one aggregate-only query: row count by score_window,
+        countif(is_low_evidence), countif(is_below_test_standard),
+        approx_quantiles(scaled_score, 4), and distinct pupils. It selects no
+        IDs.
+     4. uv run sqlfluff lint models/.
+     5. Push and open a PR to main with the description sections from CLAUDE.md.
+        Don't merge.
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-fct-sats-scores/mod
+       els/intermediate/int_pupil_subject_daily.sql)
+  ⎿  Couldn't write file
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-fct-sats-scores/mod
+       els/intermediate/int_pupil_subject_daily.sql)
+  ⎿  Added 70 lines, removed 30 lines
+       5      are not soft-deleted. Responses with no sitting (`has_sitti
+          ng = false`) have null sitting
+       6      flags and are kept.
+       7 
+       8 +    Deduplicated: a question answered more than once in a sitti
+         +ng (DQ #1) counts once, at its                                 
+       9 +    latest answer (latest `answered_at`, `response_id` as tie-b
+         +reak). `n_answered`,                                           
+      10 +    `n_attempted` and `n_correct` count latest answers only; `n
+         +_responses` counts every                                       
+      11 +    believed response, repeats included. A day whose answers we
+         +re all re-answered later keeps                                 
+      12 +    a row with `n_answered = 0`.                               
+      13 +                                                               
+      14      Grain: pupil × subject × answered_date × sitting context (h
+          as_sitting, session_type,
+      15      sitting_style, year_group_at_sitting). The context columns
+          are kept so marts can apply
+      16      scoring eligibility rules; sum over them for one row per pu
+          pil × subject × day.
+      11 -    No dedupe of repeat answers and no eligibility filters: tho
+         -se are mart decisions.                                         
+      17 
+      13 -    Incremental: insert_overwrite on daily answered_date partit
+         -ions. Each run recomputes whole                                
+      14 -    days from int_responses_enriched, so reruns are idempotent.
+         - Window:                                                       
+      15 -      - normal run: from `responses_lookback_days` (default 3) 
+         -days before the latest day                                     
+      16 -        already loaded, anchored to this table's own data (same
+         - lookback as upstream).                                        
+      17 -      - backfill run (vars `backfill_start_date`/`backfill_end_
+         -date`): exactly those days.                                    
+      18 -    Holds no history of its own, so --full-refresh is safe.    
+      18 +    Incremental: insert_overwrite on daily answered_date partit
+         +ions. A new answer can demote an                               
+      19 +    answer given up to a sitting's length earlier (47 days, DQ 
+         +#9), so each run rewrites                                      
+      20 +    `sitting_lookback_days` (L, default 60) days:              
+      21 +      - normal run: rewrite from L days before the latest day a
+         +lready loaded, anchored to this                                
+      22 +        table's own data.                                      
+      23 +      - backfill run (vars `backfill_start_date`/`backfill_end_
+         +date`): rewrite those days                                     
+      24 +        widened by L on each side.                             
+      25 +    Responses are read from L days further on each side, so eve
+         +ry sitting that touches a                                      
+      26 +    rewritten day is ranked on its full history. Holds no histo
+         +ry of its own, so                                              
+      27 +    --full-refresh is safe.                                    
+      28  -#}
+      29 
+      30 +{%- set lookback_days = var('sitting_lookback_days', 60) -%}   
+      31  {%- set backfill = get_backfill_window() -%}
+      22 -{#- Filters on answered_at, upstream's partition column, so ups
+         -tream partitions are pruned. -#}                               
+      23 -{%- set window_filter -%}                                      
+      24 -    {%- if backfill -%}                                        
+      25 -        answered_at >= timestamp('{{ backfill.start }}')       
+      26 -        and answered_at < timestamp('{{ backfill.end_exclusive 
+         -}}')                                                           
+      27 -    {%- else -%}                                               
+      28 -        answered_at >= (                                       
+      29 -            select                                             
+      30 -                timestamp(                                     
+      31 -                    date_sub(                                  
+      32 -                        max(existing.answered_date),           
+      33 -                        interval {{ var('responses_lookback_day
+         -s', 3) }} day                                                  
+      34 -                    )                                          
+      35 -                )                                              
+      36 -            from {{ this }} as existing                        
+      37 -        )                                                      
+      38 -    {%- endif -%}                                              
+      39 -{%- endset -%}                                                 
+      32 
+      33 +{%- if backfill -%}                                            
+      34 +    {%- set rewrite_start = "date_sub(date '" ~ backfill.start 
+         +~ "', interval " ~ lookback_days ~ " day)" -%}                 
+      35 +    {%- set rewrite_end = "date_add(date '" ~ backfill.end_excl
+         +usive ~ "', interval " ~ lookback_days ~ " day)" -%}           
+      36 +{%- else -%}                                                   
+      37 +    {%- set rewrite_start -%}                                  
+      38 +        (select date_sub(max(existing.answered_date), interval 
+         +{{ lookback_days }} day) from {{ this }} as existing)          
+      39 +    {%- endset -%}                                             
+      40 +    {%- set rewrite_end = none -%}                             
+      41 +{%- endif -%}                                                  
+      42 +                                                               
+      43  {{
+      44      config(
+      45          materialized='incremental',
+     ...
+      59  responses as (
+      60 
+      61      select
+      62 +        response_id,                                           
+      63          pupil_id,
+      64 +        session_id,                                            
+      65 +        question_id,                                           
+      66          subject_id,
+      67          subject_name,
+      68 +        answered_at,                                           
+      69          answered_date,
+      70          has_sitting,
+      71          session_type,
+     ...
+       79          and not coalesce(is_sitting_deleted, false)
+       80          and not coalesce(is_pupil_deleted, false)
+       81      {% if is_incremental() %}
+       76 -        and {{ window_filter }}                               
+       82 +        -- Filters on answered_at, upstream's partition column
+          +, so upstream partitions are pruned.                          
+       83 +        and answered_at >= timestamp(date_sub({{ rewrite_start
+          + }}, interval {{ lookback_days }} day))                       
+       84 +        {% if rewrite_end %}                                  
+       85 +            and answered_at < timestamp(date_add({{ rewrite_en
+          +d }}, interval {{ lookback_days }} day))                      
+       86 +        {% endif %}                                           
+       87      {% endif %}
+       88 
+       89  ),
+       90 
+       91 +ranked as (                                                   
+       92 +                                                              
+       93 +    select                                                    
+       94 +        *,                                                    
+       95 +        -- Ranked after the believed filter, so a superseded o
+          +r deleted answer never wins.                                  
+       96 +        row_number() over (                                   
+       97 +            partition by session_id, question_id              
+       98 +            order by answered_at desc, response_id desc       
+       99 +        ) = 1 as is_latest_answer                             
+      100 +    from responses                                            
+      101 +                                                              
+      102 +),                                                            
+      103 +                                                              
+      104 +rewrite_days as (                                             
+      105 +                                                              
+      106 +    select *                                                  
+      107 +    from ranked                                               
+      108 +    {% if is_incremental() %}                                 
+      109 +        where                                                 
+      110 +            answered_date >= {{ rewrite_start }}              
+      111 +            {% if rewrite_end %}                              
+      112 +                and answered_date < {{ rewrite_end }}         
+      113 +            {% endif %}                                       
+      114 +    {% endif %}                                               
+      115 +                                                              
+      116 +),                                                            
+      117 +                                                              
+      118  daily as (
+      119 
+      120      select
+     ...
+      127          session_type,
+      128          sitting_style,
+      129          year_group_at_sitting,
+       93 -        count(*) as n_answered,                               
+       94 -        countif(not is_no_attempt) as n_attempted,            
+       95 -        countif(is_correct) as n_correct                      
+       96 -    from responses                                            
+      130 +        count(*) as n_responses,                              
+      131 +        countif(is_latest_answer) as n_answered,              
+      132 +        countif(is_latest_answer and not is_no_attempt) as n_a
+          +ttempted,                                                     
+      133 +        countif(is_latest_answer and is_correct) as n_correct 
+      134 +    from rewrite_days                                         
+      135      group by
+      136          pupil_id,
+      137          subject_id,
+     ...
+      164          session_type,
+      165          sitting_style,
+      166          year_group_at_sitting,
+      167 +        n_responses,                                          
+      168          n_answered,
+      169          n_attempted,
+      170          n_correct
+     ...
+      182      session_type,
+      183      sitting_style,
+      184      year_group_at_sitting,
+      185 +    n_responses,                                              
+      186      n_answered,
+      187      n_attempted,
+      188      n_correct
+
+  Read 1 file, ran 2 shell commands (ctrl+o to expand)
+
+⏺ I've set up the worktree and rewritten int_pupil_subject_daily to dedupe
+  repeat answers over a 60-day lookback. Its fixture lacks session and question
+  IDs, so I'm fixing those unit tests next. · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Daily model passes (16/16, including both unit tests). Now checking that an
+  incremental rerun and a backfill both leave the row count unchanged.
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ Staging already has an accepted_values test on subject_name, so a new subject
+  will fail loudly. The seed doesn't need a reverse check.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the fact table itself.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-fct-sats-scores/mod
+       els/marts/fct_pupil_subject_sats_score_daily.sql)
+  ⎿  Wrote 272 lines to ~/workspace/github.com/henryn218/atom-senior-de-fea
+     t-fct-sats-scores/models/marts/fct_pupil_subject_sats_score_daily.sql
+       1 {#-
+       2     Projected KS2 SATs scaled score per pupil and subject, for e
+         ach trailing window, on every
+       3     day the pupil answered eligible questions in that subject (R
+         EADME, "SATs scaling method").
+       4 
+       5     Grain: pupil × subject × score_date × score_window. The scor
+         e on score_date is as of the
+       6     end of that day: a window of N days covers answers on score_
+         date − N + 1 .. score_date.
+     … +266 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The fact builds and all 33 tests pass, on both the first (full) and second
+  (incremental) run. Now checking idempotency and running a backfill.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Row count is stable at 3,927 (1,309 pupil-subject-days × 3 windows) after the
+  rerun, a full-range backfill, and a full refresh. Partitioning and clustering
+  are as designed. Linting next.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The lint autofix mangled the nested Jinja if blocks. I'll restructure so each
+  model builds its filter strings up front, like the original window_filter did,
+  leaving one flat if per CTE.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Lint is clean, and the counts are stable after the incremental run and the
+  backfill. Quick check of the compiled backfill filters:
+
+  Ran 5 shell commands (ctrl+o to expand)
+
+⏺ The compiled ranges are as designed. Committing the fact.
+
+  Ran 1 shell command (ctrl+o to expand)
+⏺ Now the README.
+
+  Created PR #10, ran 4 shell commands (ctrl+o to expand)
+
+⏺ I've built the score fact, fct_pupil_subject_sats_score_daily, and opened PR
+  #10: https://github.com/henryn218/atom-senior-de/pull/10. The full build
+  passes 55 of 55 tests, and I haven't merged it.
+
+  How it works
+  - Grain: one row per pupil × subject × day × window, on each day the pupil
+    answered eligible questions in that subject. Each row is the score as of the
+    end of that day.
+  - Window flag: score_window names the window (past_year, past_6_months,
+    past_3_months). is_default_window marks past_year as the headline score, and
+    a test checks there is exactly one default per pupil-subject-day.
+    window_days and window_start_date give each window's span.
+  - Scoring (as in the README):
+    - Only eligible answers count: known non-survey summative, mock or
+      entrance-exam sittings, year groups 1–6, scored subjects only.
+    - Running sums of n_answered and n_correct over each window give a pooled %
+      correct.
+    - That % becomes a raw mark on the proxy KS2 paper, which is looked up in
+      the 2026 GOV.UK table.
+    - Marks too low for a scaled score are reported as 80 with
+      is_below_test_standard. Fewer than 20 answers in a window sets
+      is_low_evidence.
+  - Repeat answers now count once. I changed int_pupil_subject_daily to count
+    only the latest answer per question per sitting; a new n_responses column
+    still counts every answer. Each run now rewrites the last 60 days, because a
+    re-answer can cancel one given up to 47 days earlier in the same sitting.
+  - Subject mapping: a new seed, atom_subject_ks2_paper, holds the subject → KS2
+    paper mapping.
+
+  Re-runs and backfills
+  - The fact updates incrementally. A change on day d moves every score up to a
+    year later, so a backfill of a date range also rewrites up to 424 days after
+    it (the 60-day lookback plus the 364-day window).
+  - Row counts stayed the same through a rerun, a full-range backfill and a full
+    refresh: 1,596 daily rows, and 3,927 fact rows (1,309 pupil-subject-days ×
+    3 windows).
+  - Unit tests cover the 91-day window boundary, the eligibility filters, the
+    README worked example (44/55 maths → 108) and the dedupe tie-break.
+
+  Before merging
+  - One full refresh is needed. The daily model gained a column, so any existing
+    environment needs dbt build -s int_pupil_subject_daily --full-refresh once.
+    That's safe, because the model keeps no history.
+  - No app table yet. Pupils with no evidence still have no score anywhere. I
+    added that table to "What I'd do next" in the README.
+  - One more check, if you approve it. I haven't run an aggregate check of the
+    score values. The query below returns no IDs and has one output row per
+    window:
+
+  select score_window, count(*) as n_rows, count(distinct pupil_id) as n_pupils,
+         countif(is_low_evidence) as n_low_evidence,
+  countif(is_below_test_standard) as n_below_standard,
+         approx_quantiles(scaled_score, 4) as scaled_score_quartiles
+  from
+  `atom-analytics-candidates.henry_naish.fct_pupil_subject_sats_score_daily`
+  group by score_window
+
+✻ Crunched for 14m 9s · done 23:52
+
+❯ go ahead and do the dbt build full refresh and the aggregate check of score   
+  values                                                                        
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The full refresh passed 49 of 49 tests, and the score values look sensible.
+
+  ┌────────────────┬───────┬────────┬──────────┬────────────┬───────────────┐
+  │                │       │        │          │            │ Scaled score  │
+  │     Window     │ Rows  │ Pupils │   Low    │ Below test │ (min / Q1 /   │
+  │                │       │        │ evidence │  standard  │ median / Q3 / │
+  │                │       │        │          │            │      max)     │
+  ├────────────────┼───────┼────────┼──────────┼────────────┼───────────────┤
+  │ past_year      │ 1,309 │ 164    │ 11       │ 0          │ 80 / 98 / 102 │
+  │ (default)      │       │        │          │            │  / 106 / 120  │
+  ├────────────────┼───────┼────────┼──────────┼────────────┼───────────────┤
+  │ past_6_months  │ 1,309 │ 164    │ 11       │ 0          │ 80 / 98 / 102 │
+  │                │       │        │          │            │  / 106 / 120  │
+  ├────────────────┼───────┼────────┼──────────┼────────────┼───────────────┤
+  │ past_3_months  │ 1,309 │ 164    │ 22       │ 2          │ 80 / 98 / 102 │
+  │                │       │        │          │            │  / 106 / 120  │
+  └────────────────┴───────┴────────┴──────────┴────────────┴───────────────┘
+
+  - Pupil coverage matches the profiling. 164 pupils have a score. That is the
+    181 pupils with sittings minus the 17 whose sittings have no responses (DQ
+    #12).
+  - Scores are in range and centred where expected. Every score is between 80
+    and 120, with the median at 102, just above the expected standard of 100.
+  - Low evidence is rare, as the README predicted. Only 11 rows in the default
+    window have fewer than 20 answers. The 3-month window has twice as many
+    low-evidence rows and the only 2 below-standard rows, because it pools the
+    fewest answers.
+  - The minimum of 80 in the longer windows is a real table score, not the floor
+    substitution: none of those rows is flagged below the test standard. Very
+    low % correct still earns marks of 3 or more, and the table converts those
+    to 80.
+  - The quartiles are the same in all three windows. That's plausible, because
+    the data covers under a year and most pupil-subject-days fall soon after a
+    termly round, so the windows often pool the same answers. I didn't test that
+    explanation directly.
+
+  Neither the build nor the check changed any files, so PR #10 is unchanged. If
+  you want these figures recorded, I can add them to the PR description's
+  verification section.
+
+✻ Crunched for 45s · done 23:54
+
+❯ go ahead and add them to pr                                                   
+
+  Ran 2 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ Two small fixes: a blank line splits the list, and "merge-prep" is unclear
+  wording.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I've added both results to the "How it was verified" section of the PR
+  description: https://github.com/henryn218/atom-senior-de/pull/10
+
+  - Full refresh: recorded as the one-off rebuild from the deploy note, run in
+    the dev dataset, with 49 of 49 tests passing.
+  - Score check: the per-window table is there, with notes on pupil coverage,
+    the 80–120 range, low evidence and the matching quartiles. I kept the caveat
+    that the quartiles explanation hasn't been tested directly.
+
+  gh pr edit failed with an unrelated GitHub error about Projects (classic)
+  being retired, so I updated the description through the GitHub API instead.
+  Only the description changed, not the branch. The PR is still open for you to
+  review and merge.
+
+✻ Cogitated for 29s · done 23:56
