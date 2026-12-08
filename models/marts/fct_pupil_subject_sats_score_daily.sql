@@ -5,14 +5,17 @@
     Grain: pupil × subject × score_date × score_window. The score on score_date is as of the
     end of that day: a window of N days covers answers on score_date − N + 1 .. score_date.
 
+    The history of measured scores: rows exist only where there is evidence. For one row per
+    pupil × scoreable subject × window as of a date, including pupils with no evidence, see
+    fct_pupil_subject_sats_score.
+
     Method:
-      1. Eligible daily counts: known sitting; non-survey summative, mock or entrance exam;
-         year group 1–6. Repeat answers are already deduplicated in int_pupil_subject_daily.
-      2. Subjects mapped to a KS2 paper (seed atom_subject_ks2_paper); Wellbeing and Screeners
-         drop out.
-      3. Running sums of n_answered and n_correct over each window in `sats_score_windows`
+      1. Eligible daily counts per pupil × scoreable subject, from
+         int_pupil_subject_eligible_daily (the eligibility rules and the subject → KS2 paper
+         mapping live there).
+      2. Running sums of n_answered and n_correct over each window in `sats_score_windows`
          (one RANGE frame per window: the frame offset must be a literal).
-      4. Pooled % correct → equivalent raw mark on the KS2 paper → GOV.UK scaled score for
+      3. Pooled % correct → equivalent raw mark on the KS2 paper → GOV.UK scaled score for
          `ks2_reference_year`. Marks with no scaled score (working below the test standard)
          are reported as 80 with is_below_test_standard.
 
@@ -68,37 +71,21 @@
 
 with
 
-pupil_subject_daily as (
+eligible_daily as (
 
     select
         pupil_id,
         subject_id,
         subject_name,
         answered_date,
-        n_answered,
-        n_correct
-    from {{ ref('int_pupil_subject_daily') }}
-    where
-        has_sitting
-        and (
-            (session_type = 'summative_assessment' and sitting_style != 'survey')
-            or session_type in ('mock_session', 'entrance_exam')
-        )
-        and year_group_at_sitting between 1 and 6
-        {% if is_incremental() %}
-            and {{ read_filter }}
-        {% endif %}
-
-),
-
-subject_papers as (
-
-    select
-        subject_name,
         ks2_subject_code,
-        is_proxy_paper
-    from {{ ref('atom_subject_ks2_paper') }}
-    where ks2_subject_code is not null
+        is_proxy_paper,
+        n_answered as n_answered_on_day,
+        n_correct as n_correct_on_day
+    from {{ ref('int_pupil_subject_eligible_daily') }}
+    {% if is_incremental() %}
+        where {{ read_filter }}
+    {% endif %}
 
 ),
 
@@ -120,31 +107,6 @@ ks2_conversion as (
         scaled_score
     from {{ ref('ks2_scaled_score_conversion') }}
     where test_year = {{ var('ks2_reference_year') }}
-
-),
-
--- One row per pupil × scored subject × day, summed over the sitting context.
-eligible_daily as (
-
-    select
-        pupil_subject_daily.pupil_id,
-        pupil_subject_daily.subject_id,
-        pupil_subject_daily.subject_name,
-        pupil_subject_daily.answered_date,
-        subject_papers.ks2_subject_code,
-        subject_papers.is_proxy_paper,
-        sum(pupil_subject_daily.n_answered) as n_answered_on_day,
-        sum(pupil_subject_daily.n_correct) as n_correct_on_day
-    from pupil_subject_daily
-    inner join subject_papers
-        on pupil_subject_daily.subject_name = subject_papers.subject_name
-    group by
-        pupil_subject_daily.pupil_id,
-        pupil_subject_daily.subject_id,
-        pupil_subject_daily.subject_name,
-        pupil_subject_daily.answered_date,
-        subject_papers.ks2_subject_code,
-        subject_papers.is_proxy_paper
 
 ),
 
@@ -197,11 +159,8 @@ scored as (
     select
         score_days.*,
         ks2_tests.max_raw_score,
-        -- NUMERIC keeps exact halves exact, so round() (halves away from zero) is deterministic.
-        cast(
-            round(cast(score_days.n_correct * ks2_tests.max_raw_score as numeric) / score_days.n_answered)
-            as int64
-        ) as equivalent_raw_mark
+        {{ equivalent_raw_mark('score_days.n_correct', 'score_days.n_answered', 'ks2_tests.max_raw_score') }}
+            as equivalent_raw_mark
     from score_days
     inner join ks2_tests
         on score_days.ks2_subject_code = ks2_tests.subject_code

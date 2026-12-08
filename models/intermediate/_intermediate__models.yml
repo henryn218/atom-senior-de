@@ -254,6 +254,62 @@ models:
         data_tests:
           - not_null
 
+  - name: int_pupil_subject_eligible_daily
+    description: >
+      Daily answer counts per pupil and scoreable subject that count towards a SATs score.
+      **The one place the scoring eligibility rules live**: both
+      `fct_pupil_subject_sats_score_daily` and `fct_pupil_subject_sats_score` read it.
+
+
+      **Eligible.** From `int_pupil_subject_daily` (believed responses, repeat answers counted
+      once at the latest answer) where the sitting is known (DQ #2), is non-survey summative,
+      mock or entrance exam, and is at year group 1–6 (DQ #6). Subjects are mapped to a KS2
+      paper with the seed `atom_subject_ks2_paper`; Wellbeing and Screeners have none and
+      drop out (DQ #13).
+
+
+      **Grain.** One row per pupil × scoreable subject × `answered_date`, summed over the
+      sitting context. A view: filters on `answered_date` reach
+      `int_pupil_subject_daily`'s daily partitions.
+    columns:
+      - name: pupil_subject_eligible_daily_id
+        description: Primary key. Surrogate key of `pupil_id`, `subject_id` and `answered_date`.
+        data_tests:
+          - unique
+          - not_null
+      - name: pupil_id
+        description: The pupil.
+        data_tests:
+          - not_null
+      - name: subject_id
+        description: Atom subject, from the course hierarchy.
+        data_tests:
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name (1:1 with `subject_id`); the key the mapping seed joins on.
+        data_tests:
+          - not_null
+      - name: answered_date
+        description: UTC day the answers were submitted.
+        data_tests:
+          - not_null
+      - name: ks2_subject_code
+        description: KS2 test whose conversion table scales this subject (`reading`, `gps` or `maths`).
+        data_tests:
+          - not_null
+      - name: is_proxy_paper
+        description: True when the KS2 test stands in for a subject without its own test (all but Maths).
+        data_tests:
+          - not_null
+      - name: n_answered
+        description: Eligible questions whose latest answer fell on this day, no-attempts included.
+        data_tests:
+          - not_null
+      - name: n_correct
+        description: Eligible latest answers on this day that were correct.
+        data_tests:
+          - not_null
+
 unit_tests:
   # Synthetic rows only. Backfill vars fix the window so the tests don't depend on max(answered_at).
   - name: test_int_responses_enriched_correction_supersedes_old_version
@@ -370,3 +426,28 @@ unit_tests:
       rows:
         - {answered_date: "2026-03-05", n_responses: 1, n_answered: 0, n_attempted: 0, n_correct: 0}
         - {answered_date: "2026-03-06", n_responses: 3, n_answered: 2, n_attempted: 2, n_correct: 2}
+
+  - name: test_int_eligible_daily_rules
+    description: >
+      Only known, non-survey summative or mock/entrance sittings at year group 1–6 count, and
+      the counted contexts are summed into one row per pupil × subject × day. Survey, year 7
+      and no-sitting answers are excluded, and an unscored subject (Wellbeing) gets no rows.
+    model: int_pupil_subject_eligible_daily
+    given:
+      - input: ref('int_pupil_subject_daily')
+        rows:
+          # Counted
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 5}
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: mock_session, sitting_style: adaptive, year_group_at_sitting: 6, n_answered: 10, n_correct: 10}
+          # Not counted
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: survey, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 7, n_answered: 10, n_correct: 10}
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: false, n_answered: 10, n_correct: 10}
+          - {pupil_id: p1, subject_id: w, subject_name: Wellbeing, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
+      - input: ref('atom_subject_ks2_paper')
+        rows:
+          - {subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false}
+          - {subject_name: Wellbeing, ks2_subject_code: null, is_proxy_paper: null}
+    expect:
+      rows:
+        - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", ks2_subject_code: maths, is_proxy_paper: false, n_answered: 20, n_correct: 15}
