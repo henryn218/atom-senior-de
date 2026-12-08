@@ -3,7 +3,7 @@
 This is the first task in the brief: map a pupil's % correct on Atom assessments onto the KS2 scaled-score range (80–120), using the GOV.UK raw-to-scaled conversion tables. "DQ #n" refers to the [Data quality issues](../README.md#data-quality-issues) table in the README. The tables that implement it are described in [Step 2](02-models.md).
 
 
-> **Status: built** in `fct_pupil_subject_sats_score_daily` (see section 7).
+> **Status: built** in `fct_pupil_subject_sats_score` (every pupil × scoreable subject × window, as of a date). See section 7.
 
 **In short:** for each pupil and Atom subject, take the % of eligible questions answered correctly in each trailing window up to the `as_of` date: past year (the default), past 6 months and past 3 months. Map the subject to its proxy KS2 paper (see [Assumptions](../README.md#assumptions)). Turn the % into an equivalent raw mark on that paper (`round(% × max_raw_score)`), then look the mark up in the GOV.UK conversion table for one fixed reference year.
 
@@ -91,11 +91,11 @@ How much a score can be trusted depends on how many eligible questions are behin
 |---|---|---|
 | ≥ 20 eligible questions in the window | from the table | none |
 | 1–19 eligible questions | from the table | `is_low_evidence = true` |
-| No eligible questions in the window | no row | |
+| No eligible questions in the window | null | `has_evidence = false`, `is_low_evidence = true` |
 
 The threshold of 20 is a judgement and is set by a dbt var. Below about 20 questions, one question moves the % by 5 points or more, which is several scaled points. `n_answered` and `n_correct` are output alongside the score, so consumers can apply their own threshold. A pupil with no evidence gets no score rather than an imputed one: inventing 100 for an inactive pupil would be worse than saying "unknown".
 
-"Every pupil, in every subject" includes pupils with no evidence (DQ #12). **Today they have no row**: the fact has rows only on days with eligible answers, and the app table is built from the fact alone, so a pupil-subject with no evidence is simply absent. The intended design is one app row per pupil × scoreable subject, built from `dim_pupils` crossed with `dim_subjects` (`where is_scoreable`) and left-joined to the fact, with a null score and `has_evidence = false` where there is none. Both dimensions are already built for this; the join is under [What I'd do next](../README.md#what-id-do-next).
+"Every pupil, in every subject" includes pupils with no evidence (DQ #12), so **every pupil × scoreable subject has a row**. `fct_pupil_subject_sats_score` and the app table are built from a spine of every non-deleted pupil in `dim_pupils` × every subject in `dim_subjects` with `is_scoreable`. The evidence is left-joined onto that spine, so a pupil-subject with none keeps its row with `has_evidence = false` and a null score. A singular test (`assert_sats_score_covers_every_pupil_subject`) fails the build if any pair is missing or duplicated. Today that is 242 pupils × 5 subjects = 1,210 app rows, of which 317 have a score; the 78 pupils with none are the 61 with no activity and the 17 whose sittings have no responses. "Every subject" means every subject that can be scored: Wellbeing and Screeners have no correct/incorrect values (DQ #13), so an 80–120 score for them would mean nothing.
 
 ## 6. Assumptions this rests on
 
@@ -106,17 +106,18 @@ The threshold of 20 is a judgement and is set by a dbt var. Below about 20 quest
 ## 7. How it fits the table design
 
 ```
-int_responses_enriched ──► int_pupil_subject_daily ──► fct_pupil_subject_sats_score_daily
- (versioned responses)      (deduplicated daily counts)   (running-window scores)
-                                                            ▲   ▲
-                     atom_subject_ks2_paper, ks2_scaled_score_tests/_conversion (seeds)
+int_responses_enriched ──► int_pupil_subject_daily ──► fct_pupil_subject_sats_score ──► app_pupil_subject_sats_score
+ (versioned responses)      (deduplicated daily counts)   (every pupil × subject × window,   (headline window,
+                                                            as of one date)                   one row per pupil × subject)
+                    dim_pupils × dim_subjects × windows (spine) ──┘ ▲
+                              ks2_scaled_score_tests/_conversion (seeds)
 ```
 
 - **Daily counts:** `int_pupil_subject_daily` deduplicates repeat answers (rule 1) and counts `n_answered` / `n_correct` per pupil × subject × day, keeping the sitting context in the grain so the eligibility rules can be applied downstream.
-- **Scores:** `fct_pupil_subject_sats_score_daily` applies the eligibility rules and the subject → paper seed, then for each window in `sats_score_windows` takes `sum(...) over (partition by pupil_id, subject_id order by unix_date(answered_date) range between window_days − 1 preceding and current row)`. A window of N days on `score_date` D covers answers on D − N + 1 to D: section 3's `(as_of − window_days, as_of]` at daily grain. Each window is a separate `union all` block because a RANGE frame needs a literal offset. Rows exist on each **pupil-subject active day** (a day with eligible answers in that subject), the days on which that score can rise or fall because of new evidence. Every row therefore has evidence, so there is no `has_evidence` column.
-- **Window flag:** `score_window` names the window, `window_days` and `window_start_date` give its span, and `is_default_window` marks the headline (`past_year`). A singular test checks there is exactly one default per pupil-subject-day.
-- **Point-in-time:** each row is the score as it stood at the end of `score_date`. For an `as_of` that isn't an active day, recompute the sum from `int_pupil_subject_daily` over `(as_of − window_days, as_of]`: the score is a pure function of (`as_of`, the believed responses up to `as_of`, the vars). Carrying forward the latest earlier row is only right if no answers have dropped out of the window since.
-- **App table:** `app_pupil_subject_sats_score` takes the latest `past_year` row per pupil × subject from this fact (see [Step 2](02-models.md)). Giving pupils with no evidence an explicit row (null score, `has_evidence = false`; DQ #12) is under [What I'd do next](../README.md#what-id-do-next).
+- **Scores:** `fct_pupil_subject_sats_score` applies the eligibility rules (section 1) to the daily counts, sums them over `(as_of − window_days, as_of]` for each window in `sats_score_windows`, and converts the pooled % with the GOV.UK tables. The sums are exact for `as_of_date`, so evidence that has aged out of a window drops out rather than being carried forward. The sums are left-joined onto a spine of every non-deleted pupil × scoreable subject × window (section 5), so every pupil has a row; the subject → paper mapping comes from `dim_subjects`.
+- **Window flag:** `score_window` names the window, `window_days` and `window_start_date` give its span, and `is_default_window` marks the headline (`past_year`). The coverage test's "exactly one app row per pupil × subject" also guarantees exactly one default window.
+- **Point-in-time:** the score is a pure function of (`as_of`, the believed responses up to `as_of`, the vars). To see scores as they stood on any date, rebuild with that date: `dbt build -s fct_pupil_subject_sats_score+ --vars '{sats_as_of_date: "2026-06-30"}'`. Without the var, `as_of_date` is the latest `answered_date` loaded in `int_pupil_subject_daily`, never the wall clock, so reruns give the same rows. Event timestamps and response versions are kept upstream, so any past date can be recomputed.
+- **App table:** `app_pupil_subject_sats_score` is the `past_year` rows of `fct_pupil_subject_sats_score`: one row per pupil × scoreable subject, with a null score and `has_evidence = false` where there is no evidence (see [Step 2](02-models.md)).
 
 ## Reference data: KS2 conversion tables
 

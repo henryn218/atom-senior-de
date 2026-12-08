@@ -254,7 +254,6 @@ models:
         data_tests:
           - not_null
 
-
 unit_tests:
   # Synthetic rows only. Backfill vars fix the window so the tests don't depend on max(answered_at).
   - name: test_int_responses_enriched_correction_supersedes_old_version
