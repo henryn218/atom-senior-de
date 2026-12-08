@@ -4,22 +4,29 @@ models:
   - name: app_pupil_subject_sats_score
     description: >
       The pupil's current projected KS2 SATs scaled score (80–120) in each subject, for the
-      web app's pupil scores page. A narrow copy of `fct_pupil_subject_sats_score_daily`,
-      shaped for the production Postgres database.
+      web app's pupil scores page. **One row for every pupil, in every scoreable subject**,
+      whether or not they have evidence. A narrow copy of the headline window of
+      `fct_pupil_subject_sats_score`, shaped for the production Postgres database.
 
 
-      **Grain.** One row per pupil × subject. Only the headline window (`past_year`,
-      `is_default_window` in the fact), taken from the latest `score_date` the pupil has in
-      that subject. The score is as it stood at the end of `score_date`; a pupil who has not
-      answered eligible questions since keeps that older score, and the app should show the
-      date next to it. Pupils and subjects with no eligible evidence (DQ #12; also Wellbeing
-      and Screeners, which have no KS2 paper) have **no row**: the app shows "no score yet".
+      **Grain.** One row per non-deleted pupil × scoreable subject (the five subjects with a
+      KS2 paper; Wellbeing and Screeners have no correct/incorrect values, DQ #13). Only the
+      headline window (`past_year`), as of `as_of_date`. A singular test
+      (`assert_sats_score_covers_every_pupil_subject`) fails the build if any pair is missing
+      or duplicated.
 
 
-      **Narrow on purpose.** Only what the app displays: the score, its date, and three flags
+      **No evidence, no score.** When the pupil has answered no eligible questions in the
+      subject in the past year (including the pupils with no activity at all, DQ #12),
+      `has_evidence` is false and `scaled_score` is null: the app shows "no score yet". No
+      score is imputed. A score whose evidence has aged out of the window also becomes "no
+      score yet" rather than being carried forward.
+
+
+      **Narrow on purpose.** Only what the app displays: the score, its dates, and the flags
       that change how it is shown. Window bounds, answer counts, % correct, raw marks and the
-      conversion table year stay in the fact for analysts. History (scores as of past dates)
-      also stays in the fact.
+      conversion table year stay in the mart for analysts; dated history stays in
+      `fct_pupil_subject_sats_score_daily`.
 
 
       **Postgres.** Flat, no nested or repeated fields, no floating-point columns. Types map
@@ -28,16 +35,20 @@ models:
       `pupil_id`, the app's lookup key.
 
 
-      **Build.** Rebuilt in full each run (a `table`). It reads only the default-window rows
-      of the fact, which is at pupil × subject × day grain, far smaller than `responses`, so
-      the app layer never scans raw response data. Contract enforced.
+      **Build.** Rebuilt in full each run (a `table`) from the mart, which is pupils ×
+      subjects × windows rows, so the app layer never scans response data. Contract enforced.
     data_tests:
       - dbt_utils.unique_combination_of_columns:
           arguments:
             combination_of_columns: [pupil_id, subject_id]
       - dbt_utils.expression_is_true:
           arguments:
+            expression: "has_evidence = (scaled_score is not null) and has_evidence = (last_evidence_date is not null) and has_evidence = (is_below_test_standard is not null)"
+      - dbt_utils.expression_is_true:
+          arguments:
             expression: "not is_below_test_standard or scaled_score = 80"
+          config:
+            where: "has_evidence"
     columns:
       - name: pupil_subject_sats_score_id
         description: >
@@ -59,7 +70,7 @@ models:
           - not_null
           - relationships:
               arguments:
-                to: ref('stg_de_raw__pupils')
+                to: ref('dim_pupils')
                 field: pupil_id
       - name: subject_id
         description: Atom subject, from the course hierarchy.
@@ -68,6 +79,10 @@ models:
           - type: not_null
         data_tests:
           - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_subjects')
+                field: subject_id
       - name: subject_name
         description: Human-readable Atom subject name, for display (1:1 with `subject_id`).
         data_type: string
@@ -75,35 +90,39 @@ models:
           - type: not_null
         data_tests:
           - not_null
-      - name: scaled_score
-        description: >
-          Projected KS2 scaled score, 80–120, pooled over the year up to `score_date`. 80 is
-          a floor, not a measured score, when `is_below_test_standard`.
-        data_type: int64
-        constraints:
-          - type: not_null
-        data_tests:
-          - not_null
-          - dbt_utils.accepted_range:
-              arguments:
-                min_value: 80
-                max_value: 120
-      - name: score_date
-        description: UTC day the score is as of (end of day), the pupil's latest day of eligible answers in the subject.
+      - name: as_of_date
+        description: UTC day the score is as of (end of day). The same on every row of one build.
         data_type: date
         constraints:
           - type: not_null
         data_tests:
           - not_null
-      - name: is_below_test_standard
-        description: True when the pupil is working below the test standard; show that rather than "80".
+      - name: has_evidence
+        description: True when the pupil answered eligible questions in the subject in the past year up to `as_of_date`. False means "no score yet".
         data_type: bool
         constraints:
           - type: not_null
         data_tests:
           - not_null
+      - name: scaled_score
+        description: >
+          Projected KS2 scaled score, 80–120, pooled over the year up to `as_of_date`. 80 is a
+          floor, not a measured score, when `is_below_test_standard`. Null when `has_evidence`
+          is false.
+        data_type: int64
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 80
+                max_value: 120
+      - name: last_evidence_date
+        description: Latest UTC day in the window with eligible answers in the subject, so the app can show how recent the evidence is. Null without evidence.
+        data_type: date
+      - name: is_below_test_standard
+        description: True when the pupil is working below the test standard; show that rather than "80". Null without evidence.
+        data_type: bool
       - name: is_low_evidence
-        description: True when the score rests on fewer than `sats_low_evidence_threshold` (default 20) answers; show it as provisional.
+        description: True when the score rests on fewer than `sats_low_evidence_threshold` (default 20) answers; show it as provisional. Always true without evidence.
         data_type: bool
         constraints:
           - type: not_null
@@ -119,20 +138,18 @@ models:
 
 unit_tests:
   # Synthetic rows only.
-  - name: test_app_sats_score_latest_default_window
+  - name: test_app_sats_score_default_window_every_pupil
     description: >
-      Maths has two score dates, each with a default and a non-default window: only the
-      latest date's default-window row is kept. English has one date and is kept.
+      Only default-window rows are kept. p1 has a Maths score; p2 has no evidence and still
+      gets a row, with a null score.
     model: app_pupil_subject_sats_score
     given:
-      - input: ref('fct_pupil_subject_sats_score_daily')
+      - input: ref('fct_pupil_subject_sats_score')
         rows:
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, score_date: "2026-01-10", is_default_window: true, scaled_score: 100, is_below_test_standard: false, is_low_evidence: true, is_proxy_paper: false}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, score_date: "2026-01-10", is_default_window: false, scaled_score: 101, is_below_test_standard: false, is_low_evidence: true, is_proxy_paper: false}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, score_date: "2026-03-05", is_default_window: true, scaled_score: 106, is_below_test_standard: false, is_low_evidence: false, is_proxy_paper: false}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, score_date: "2026-03-05", is_default_window: false, scaled_score: 110, is_below_test_standard: false, is_low_evidence: false, is_proxy_paper: false}
-          - {pupil_id: p1, subject_id: e, subject_name: English, score_date: "2026-02-01", is_default_window: true, scaled_score: 80, is_below_test_standard: true, is_low_evidence: true, is_proxy_paper: true}
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, as_of_date: "2026-06-30", is_default_window: true, has_evidence: true, scaled_score: 106, last_evidence_date: "2026-03-05", is_below_test_standard: false, is_low_evidence: false, is_proxy_paper: false}
+          - {pupil_id: p1, subject_id: m, subject_name: Maths, as_of_date: "2026-06-30", is_default_window: false, has_evidence: false, scaled_score: null, last_evidence_date: null, is_below_test_standard: null, is_low_evidence: true, is_proxy_paper: false}
+          - {pupil_id: p2, subject_id: m, subject_name: Maths, as_of_date: "2026-06-30", is_default_window: true, has_evidence: false, scaled_score: null, last_evidence_date: null, is_below_test_standard: null, is_low_evidence: true, is_proxy_paper: false}
     expect:
       rows:
-        - {pupil_id: p1, subject_id: m, subject_name: Maths, scaled_score: 106, score_date: "2026-03-05", is_below_test_standard: false, is_low_evidence: false, is_proxy_paper: false}
-        - {pupil_id: p1, subject_id: e, subject_name: English, scaled_score: 80, score_date: "2026-02-01", is_below_test_standard: true, is_low_evidence: true, is_proxy_paper: true}
+        - {pupil_id: p1, subject_id: m, subject_name: Maths, as_of_date: "2026-06-30", has_evidence: true, scaled_score: 106, last_evidence_date: "2026-03-05", is_below_test_standard: false, is_low_evidence: false, is_proxy_paper: false}
+        - {pupil_id: p2, subject_id: m, subject_name: Maths, as_of_date: "2026-06-30", has_evidence: false, scaled_score: null, last_evidence_date: null, is_below_test_standard: null, is_low_evidence: true, is_proxy_paper: false}
