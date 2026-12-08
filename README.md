@@ -111,7 +111,7 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 
 ## AI usage
 
-Built with Claude Code. Chat logs are in [`docs/ai-logs/`](docs/ai-logs/), one file per session. Claude only saw schemas, metadata and aggregates, never row-level pupil data. See `.claude/CLAUDE.md` (data governance) and `.claude/hooks/block_row_level_data.py`.
+Built with Claude Code. Chat logs are in [`docs/ai-logs/`](docs/ai-logs/), one file per session. Claude only saw schemas, metadata and aggregates, never row-level pupil data. See `.claude/CLAUDE.md` (data governance) and `.claude/hooks/block_row_level_data.py`. `.claude/CLAUDE.md` contains further project context. Relevant skills provided by bigquery and dbt plugins installed as part of project set up.
 
 My workflow was as follows:
 - Discuss the task in a Claude chat. This was exploratory and interactive, in order to get a feel for the kinds of questions I should be thinking about;
