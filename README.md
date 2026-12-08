@@ -112,3 +112,10 @@ Profiled with the aggregate-only queries in [`analyses/`](analyses/) (`profile_0
 ## AI usage
 
 Built with Claude Code. Chat logs are in [`docs/ai-logs/`](docs/ai-logs/), one file per session. Claude only saw schemas, metadata and aggregates, never row-level pupil data. See `.claude/CLAUDE.md` (data governance) and `.claude/hooks/block_row_level_data.py`.
+
+My workflow was as follows:
+- Discuss the task in a Claude chat. This was exploratory and interactive, in order to get a feel for the kinds of questions I should be thinking about;
+- The outcome of that freeform conversation was a series of steps that outlined a broad plan;
+- Each step of that plan was given to Claude Code in plan mode;
+- Once a plan was finalised, it was executed, a PR was raised, I reviewed, and merged;
+- Each plan and execution is contained in each of the Claude log files in the `docs` folder.
