@@ -1,62 +1,80 @@
 version: 2
 
 models:
-  - name: fct_pupil_subject_sats_score_daily
+  - name: fct_pupil_subject_sats_score
     description: >
-      Projected KS2 SATs scaled score (80–120) per pupil and subject, for each trailing
-      window, on every day the pupil answered eligible questions in that subject. Implements
-      the README's "SATs scaling method": pooled % correct over the window → equivalent raw
-      mark on the subject's (proxy) KS2 paper → GOV.UK scaled score for `ks2_reference_year`.
-      A projection ("if this pupil sat the KS2 paper and performed as on Atom"), not a
-      measured result.
+      Projected KS2 SATs scaled score (80–120) for **every pupil, in every scoreable
+      subject**, for each trailing window, as of one date. The mart the app table reads, and
+      the one that answers the brief directly. Implements the README's "SATs scaling method":
+      pooled % correct over the window → equivalent raw mark on the subject's (proxy) KS2
+      paper → GOV.UK scaled score for `ks2_reference_year`. A projection ("if this pupil sat
+      the KS2 paper and performed as on Atom"), not a measured result.
 
 
-      **Grain.** One row per pupil × subject × `score_date` × `score_window`. The score is as
-      of the end of `score_date`: a window of `window_days` covers answers from
-      `window_start_date` to `score_date`, inclusive. Windows come from the var
-      `sats_score_windows` (default `past_year` 365 days, the headline; `past_6_months` 182;
-      `past_3_months` 91). Each pupil-subject-day has one row per window, and exactly one has
-      `is_default_window`.
+      **Grain.** One row per pupil × scoreable subject × `score_window`, as of `as_of_date`.
+      **Complete by construction:** the rows come from a spine of every non-deleted pupil in
+      `dim_pupils` (active or not, DQ #12) × every subject in `dim_subjects` with
+      `is_scoreable` × every window in `sats_score_windows`; evidence is left-joined onto it.
+      Wellbeing and Screeners have no KS2 paper and no correct/incorrect values (DQ #13), so
+      they are not scoreable subjects.
 
 
       **Eligibility.** Daily counts from `int_pupil_subject_daily` (believed responses, repeat
-      answers counted once at the latest answer) where the sitting is known, is non-survey
-      summative, mock or entrance exam, and is at year group 1–6. Subjects without a KS2 paper
-      in `atom_subject_ks2_paper` (Wellbeing, Screeners) have no rows.
+      answers counted once at the latest answer) where the sitting is known (DQ #2), is
+      non-survey summative, mock or entrance exam, and is at year group 1–6 (DQ #6).
 
 
-      **Coverage.** Only days with eligible answers in the subject get a row, so every row has
-      evidence. For a score as of any other date, take the latest `score_date` on or before
-      it per window, and treat it as unchanged only if no answers fell out of the window in
-      between (or recompute from `int_pupil_subject_daily`). Pupils and subjects with no
-      eligible evidence (DQ #12) have no rows here.
+      **No evidence, no score.** A pupil-subject with no eligible answers in a window keeps
+      its row with `has_evidence = false`, `n_answered = 0` and a null `scaled_score` (and
+      null `pct_correct`, `equivalent_raw_mark`, `is_below_test_standard`). The app shows "no
+      score yet". No score is imputed: an invented number would be read as a measurement.
 
 
-      **Incremental.** `insert_overwrite` on daily `score_date` partitions, clustered on
-      `pupil_id`, `subject_id`. A changed daily count on day d changes scores up to
-      d + max window − 1, so a normal run rewrites from `sitting_lookback_days` before the latest
-      `score_date` loaded, and a backfill rewrites its range widened by `sitting_lookback_days`
-      back and `sitting_lookback_days` + max window − 1 forward. Daily counts are read from a
-      further max window − 1 days back so every running sum sees its whole window. Holds no
-      history of its own, so `--full-refresh` is safe.
+      **Point-in-time.** `as_of_date` is the var `sats_as_of_date` if set
+      (`dbt build -s fct_pupil_subject_sats_score+ --vars '{sats_as_of_date: "2026-06-30"}'`),
+      otherwise the latest `answered_date` in `int_pupil_subject_daily`. Never the
+      wall clock, so reruns on the same data give the same rows. Window sums are exact for
+      `as_of_date` (answers on `window_start_date` .. `as_of_date`), so evidence that has aged
+      out of a window drops out rather than being carried forward.
+
+
+      **Build.** A table, rebuilt each run. Reads at most the longest window of
+      `int_pupil_subject_daily` (daily counts, never responses; partition-pruned on
+      `answered_date` when `sats_as_of_date` is set) and writes pupils × subjects × windows
+      rows.
     data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [pupil_id, subject_id, score_window]
       - dbt_utils.expression_is_true:
           arguments:
-            expression: "n_answered > 0 and n_correct between 0 and n_answered"
+            expression: "has_evidence = (n_answered > 0) and has_evidence = (scaled_score is not null)"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "n_correct between 0 and n_answered"
       - dbt_utils.expression_is_true:
           arguments:
             expression: "equivalent_raw_mark between 0 and max_raw_score"
+          config:
+            where: "has_evidence"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "last_evidence_date between window_start_date and as_of_date"
+          config:
+            where: "has_evidence"
       - dbt_utils.expression_is_true:
           arguments:
             expression: "not is_below_test_standard or scaled_score = 80"
+          config:
+            where: "has_evidence"
     columns:
-      - name: pupil_subject_score_id
-        description: Primary key. Surrogate key of `pupil_id`, `subject_id`, `score_date` and `score_window`.
+      - name: pupil_subject_window_score_id
+        description: Primary key. Surrogate key of `pupil_id`, `subject_id` and `score_window` (stable across `as_of_date`s).
         data_tests:
           - unique
           - not_null
       - name: pupil_id
-        description: The pupil. Cluster key.
+        description: The pupil. Every non-deleted pupil in `dim_pupils` appears.
         data_tests:
           - not_null
           - relationships:
@@ -64,7 +82,7 @@ models:
                 to: ref('dim_pupils')
                 field: pupil_id
       - name: subject_id
-        description: Atom subject, from the course hierarchy. Cluster key.
+        description: Atom subject. Every scoreable subject in `dim_subjects` appears.
         data_tests:
           - not_null
           - relationships:
@@ -75,43 +93,45 @@ models:
         description: Human-readable Atom subject name (1:1 with `subject_id`).
         data_tests:
           - not_null
-      - name: score_date
-        description: >
-          UTC day the score is as of (end of day). A day on which the pupil answered eligible
-          questions in the subject. Partition column (daily).
-        data_tests:
-          - not_null
       - name: score_window
-        description: Name of the trailing window the score is pooled over, from the var `sats_score_windows`.
+        description: Name of the trailing window, from the var `sats_score_windows`.
         data_tests:
           - not_null
           - accepted_values:
               arguments:
                 values: [past_year, past_6_months, past_3_months]
       - name: window_days
-        description: Length of the window in days, `score_date` included.
+        description: Length of the window in days, `as_of_date` included.
         data_tests:
           - not_null
       - name: is_default_window
-        description: True for the headline window (`past_year`), the one to show when only one score is shown.
+        description: True for the headline window (`past_year`), the one the app shows.
+        data_tests:
+          - not_null
+      - name: as_of_date
+        description: UTC day the score is as of (end of day). The same on every row of one build.
         data_tests:
           - not_null
       - name: window_start_date
-        description: First day of the window (`score_date` − `window_days` + 1).
+        description: First day of the window (`as_of_date` − `window_days` + 1).
         data_tests:
           - not_null
+      - name: has_evidence
+        description: True when the pupil answered at least one eligible question in the subject within the window. False means "no score yet".
+        data_tests:
+          - not_null
+      - name: last_evidence_date
+        description: Latest day in the window with eligible answers. Null without evidence.
       - name: n_answered
-        description: Eligible questions answered in the window (latest answer per question per sitting; no-attempts included).
+        description: Eligible questions answered in the window (latest answer per question per sitting). 0 without evidence.
         data_tests:
           - not_null
       - name: n_correct
-        description: Eligible questions answered correctly in the window.
+        description: Eligible questions answered correctly in the window. 0 without evidence.
         data_tests:
           - not_null
       - name: pct_correct
-        description: "`n_correct / n_answered`, pooled over every question in the window."
-        data_tests:
-          - not_null
+        description: "`n_correct / n_answered`. Null without evidence."
       - name: ks2_subject_code
         description: KS2 test whose conversion table scales this subject (`reading`, `gps` or `maths`).
         data_tests:
@@ -120,7 +140,7 @@ models:
               arguments:
                 values: [gps, reading, maths]
       - name: is_proxy_paper
-        description: True when the KS2 test stands in for a subject without its own test (all but Maths), so the score isn't like-for-like.
+        description: True when the KS2 test stands in for a subject without its own test (all but Maths).
         data_tests:
           - not_null
       - name: conversion_table_year
@@ -132,35 +152,28 @@ models:
         data_tests:
           - not_null
       - name: equivalent_raw_mark
-        description: "`round(pct_correct × max_raw_score)`, halves away from zero: the mark this % would earn on the KS2 test."
-        data_tests:
-          - not_null
+        description: "`round(pct_correct × max_raw_score)`, halves away from zero. Null without evidence."
       - name: scaled_score
         description: >
-          Projected KS2 scaled score, 80–120, from the conversion table at
-          `equivalent_raw_mark`. 80 when the mark earns no scaled score (see
-          `is_below_test_standard`).
+          Projected KS2 scaled score, 80–120. 80 is a floor, not a measured score, when
+          `is_below_test_standard`. Null when `has_evidence` is false.
         data_tests:
-          - not_null
           - dbt_utils.accepted_range:
               arguments:
                 min_value: 80
                 max_value: 120
       - name: is_below_test_standard
-        description: >
-          True when the equivalent mark earns no scaled score in the table (working below the
-          test standard; marks 0–2). `scaled_score` is then the floor, 80, not a measured 80.
-        data_tests:
-          - not_null
+        description: True when the equivalent mark earns no scaled score (working below the test standard). Null without evidence.
       - name: is_low_evidence
-        description: True when `n_answered` is below the var `sats_low_evidence_threshold` (default 20).
+        description: True when `n_answered` is below the var `sats_low_evidence_threshold` (default 20). Always true without evidence.
         data_tests:
           - not_null
 
   - name: dim_pupils
     description: >
       One row per pupil: every pupil in `de_raw.pupils`, including the 61 with no activity
-      (DQ #12), so "every pupil" can be covered by crossing this with `dim_subjects`.
+      (DQ #12). The pupil side of the spine `fct_pupil_subject_sats_score` is built on, so
+      "every pupil" has a row.
 
 
       **Type-1 (current state).** The activity and year-group columns are as of the latest
@@ -171,7 +184,7 @@ models:
 
       **From sittings only.** Activity is summarised from `assessment_sittings` (small, slow
       growing), not responses, so the full rebuild stays cheap as responses grow. Deleted
-      sittings are ignored. Response-level evidence lives in `fct_pupil_subject_sats_score_daily`.
+      sittings are ignored. Response-level evidence lives in `fct_pupil_subject_sats_score`.
     data_tests:
       - dbt_utils.equal_rowcount:
           arguments:
@@ -224,8 +237,8 @@ models:
     description: >
       One row per Atom subject, from the course hierarchy, with the KS2 paper whose GOV.UK
       conversion table scales it (seed `atom_subject_ks2_paper`). Crossed with `dim_pupils`
-      (`where is_scoreable`) it gives the pupil × subject spine for "every pupil, in every
-      subject". The relationship test on `subject_name` fails the build if a new Atom subject
+      (`where is_scoreable`) it gives the pupil × subject spine of
+      `fct_pupil_subject_sats_score`, "every pupil, in every subject". The relationship test on `subject_name` fails the build if a new Atom subject
       appears without a mapping, so it can't silently go unscored.
     columns:
       - name: subject_id
@@ -270,110 +283,6 @@ models:
 
 unit_tests:
   # Synthetic rows only.
-  - name: test_fct_sats_score_window_boundaries
-    description: >
-      Answers on 2026-01-01 and 2026-04-02 (91 days apart). On 2026-04-02 the 91-day window
-      covers 2026-01-02..2026-04-02 and excludes the first day; the 182- and 365-day windows
-      include it.
-    model: fct_pupil_subject_sats_score_daily
-    overrides:
-      macros:
-        is_incremental: false
-    given:
-      - input: ref('int_pupil_subject_daily')
-        rows:
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-01-01", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-04-02", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 0}
-      - input: ref('atom_subject_ks2_paper')
-        rows:
-          - {subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false}
-      - input: ref('ks2_scaled_score_tests')
-        rows:
-          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
-      - input: ref('ks2_scaled_score_conversion')
-        rows:
-          - {test_year: 2026, subject_code: maths, raw_score: 0, scaled_score: null}
-    expect:
-      rows:
-        - {score_date: "2026-01-01", score_window: past_year, n_answered: 10, n_correct: 10, window_start_date: "2025-01-02"}
-        - {score_date: "2026-01-01", score_window: past_6_months, n_answered: 10, n_correct: 10, window_start_date: "2025-07-04"}
-        - {score_date: "2026-01-01", score_window: past_3_months, n_answered: 10, n_correct: 10, window_start_date: "2025-10-03"}
-        - {score_date: "2026-04-02", score_window: past_year, n_answered: 20, n_correct: 10, window_start_date: "2025-04-03"}
-        - {score_date: "2026-04-02", score_window: past_6_months, n_answered: 20, n_correct: 10, window_start_date: "2025-10-03"}
-        - {score_date: "2026-04-02", score_window: past_3_months, n_answered: 10, n_correct: 0, window_start_date: "2026-01-02"}
-
-  - name: test_fct_sats_score_eligibility
-    description: >
-      Only known, non-survey summative or mock/entrance sittings at year group 1–6 count.
-      Survey, year 7 and no-sitting answers are excluded, and an unscored subject (Wellbeing)
-      gets no rows.
-    model: fct_pupil_subject_sats_score_daily
-    overrides:
-      macros:
-        is_incremental: false
-    given:
-      - input: ref('int_pupil_subject_daily')
-        rows:
-          # Counted
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 5}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: mock_session, sitting_style: adaptive, year_group_at_sitting: 6, n_answered: 10, n_correct: 10}
-          # Not counted
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: survey, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 7, n_answered: 10, n_correct: 10}
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: false, n_answered: 10, n_correct: 10}
-          - {pupil_id: p1, subject_id: w, subject_name: Wellbeing, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
-      - input: ref('atom_subject_ks2_paper')
-        rows:
-          - {subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false}
-          - {subject_name: Wellbeing, ks2_subject_code: null, is_proxy_paper: null}
-      - input: ref('ks2_scaled_score_tests')
-        rows:
-          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
-      - input: ref('ks2_scaled_score_conversion')
-        rows:
-          - {test_year: 2026, subject_code: maths, raw_score: 83, scaled_score: 106}
-    expect:
-      rows:
-        - {subject_id: m, score_window: past_year, n_answered: 20, n_correct: 15, equivalent_raw_mark: 83}
-        - {subject_id: m, score_window: past_6_months, n_answered: 20, n_correct: 15, equivalent_raw_mark: 83}
-        - {subject_id: m, score_window: past_3_months, n_answered: 20, n_correct: 15, equivalent_raw_mark: 83}
-
-  - name: test_fct_sats_score_conversion
-    description: >
-      README worked example: 44 of 55 maths questions → 80% → mark 88 of 110 → 108 on the 2026
-      table (the 2025 row is ignored). 0 of 10 English questions → reading mark 0, which has no
-      scaled score → 80 with is_below_test_standard, and low evidence (10 < 20).
-    model: fct_pupil_subject_sats_score_daily
-    overrides:
-      macros:
-        is_incremental: false
-      vars:
-        sats_score_windows:
-          - {name: past_year, days: 365, is_default: true}
-    given:
-      - input: ref('int_pupil_subject_daily')
-        rows:
-          - {pupil_id: p1, subject_id: m, subject_name: Maths, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 6, n_answered: 55, n_correct: 44}
-          - {pupil_id: p1, subject_id: e, subject_name: English, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 6, n_answered: 10, n_correct: 0}
-      - input: ref('atom_subject_ks2_paper')
-        rows:
-          - {subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false}
-          - {subject_name: English, ks2_subject_code: reading, is_proxy_paper: true}
-      - input: ref('ks2_scaled_score_tests')
-        rows:
-          - {test_year: 2025, subject_code: maths, max_raw_score: 110}
-          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
-          - {test_year: 2026, subject_code: reading, max_raw_score: 50}
-      - input: ref('ks2_scaled_score_conversion')
-        rows:
-          - {test_year: 2025, subject_code: maths, raw_score: 88, scaled_score: 105}
-          - {test_year: 2026, subject_code: maths, raw_score: 88, scaled_score: 108}
-          - {test_year: 2026, subject_code: reading, raw_score: 0, scaled_score: null}
-    expect:
-      rows:
-        - {subject_id: m, ks2_subject_code: maths, is_proxy_paper: false, conversion_table_year: 2026, equivalent_raw_mark: 88, scaled_score: 108, is_below_test_standard: false, is_low_evidence: false, is_default_window: true}
-        - {subject_id: e, ks2_subject_code: reading, is_proxy_paper: true, conversion_table_year: 2026, equivalent_raw_mark: 0, scaled_score: 80, is_below_test_standard: true, is_low_evidence: true, is_default_window: true}
-
   - name: test_dim_pupils_latest_year_group_and_inactive_pupils
     description: >
       p1's latest sittings are an entrance exam (Year 11), a Year 14 sitting and a deleted
@@ -395,3 +304,132 @@ unit_tests:
       rows:
         - {pupil_id: p1, has_sittings: true, n_sittings: 3, first_sitting_at: "2026-03-01 10:00:00", last_sitting_at: "2026-09-03 10:00:00", latest_year_group: 5, latest_year_group_at: "2026-03-01 10:00:00"}
         - {pupil_id: p2, has_sittings: false, n_sittings: 0, first_sitting_at: null, last_sitting_at: null, latest_year_group: null, latest_year_group_at: null}
+
+  - name: test_fct_sats_score_every_pupil_subject
+    description: >
+      As of 2026-06-30. p1 has Maths evidence in every window, and English evidence on
+      2026-01-15 only, inside the 182-day window but not the 91-day one. p2 has no activity
+      and still gets a row per subject and window, with no score. p3 is deleted and Wellbeing
+      isn't scoreable: neither appears. Answers after as_of_date (2026-07-05) and before the
+      365-day window (2025-06-30) are ignored.
+    model: fct_pupil_subject_sats_score
+    overrides:
+      vars:
+        sats_as_of_date: "2026-06-30"
+    given:
+      - input: ref('dim_pupils')
+        rows:
+          - {pupil_id: p1, is_deleted: false}
+          - {pupil_id: p2, is_deleted: false}
+          - {pupil_id: p3, is_deleted: true}
+      - input: ref('dim_subjects')
+        rows:
+          - {subject_id: m, subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false, is_scoreable: true}
+          - {subject_id: e, subject_name: English, ks2_subject_code: reading, is_proxy_paper: true, is_scoreable: true}
+          - {subject_id: w, subject_name: Wellbeing, ks2_subject_code: null, is_proxy_paper: null, is_scoreable: false}
+      - input: ref('int_pupil_subject_daily')
+        rows:
+          - {pupil_id: p1, subject_id: m, answered_date: "2025-06-30", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 0}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-06-01", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 55, n_correct: 44}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-07-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 0}
+          - {pupil_id: p1, subject_id: e, answered_date: "2026-01-15", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 0}
+          - {pupil_id: p3, subject_id: m, answered_date: "2026-06-01", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
+      - input: ref('ks2_scaled_score_tests')
+        rows:
+          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
+          - {test_year: 2026, subject_code: reading, max_raw_score: 50}
+      - input: ref('ks2_scaled_score_conversion')
+        rows:
+          - {test_year: 2026, subject_code: maths, raw_score: 88, scaled_score: 108}
+          - {test_year: 2026, subject_code: reading, raw_score: 0, scaled_score: null}
+    expect:
+      rows:
+        - {pupil_id: p1, subject_id: m, score_window: past_year, has_evidence: true, n_answered: 55, last_evidence_date: "2026-06-01", scaled_score: 108, is_below_test_standard: false}
+        - {pupil_id: p1, subject_id: m, score_window: past_6_months, has_evidence: true, n_answered: 55, last_evidence_date: "2026-06-01", scaled_score: 108, is_below_test_standard: false}
+        - {pupil_id: p1, subject_id: m, score_window: past_3_months, has_evidence: true, n_answered: 55, last_evidence_date: "2026-06-01", scaled_score: 108, is_below_test_standard: false}
+        - {pupil_id: p1, subject_id: e, score_window: past_year, has_evidence: true, n_answered: 10, last_evidence_date: "2026-01-15", scaled_score: 80, is_below_test_standard: true}
+        - {pupil_id: p1, subject_id: e, score_window: past_6_months, has_evidence: true, n_answered: 10, last_evidence_date: "2026-01-15", scaled_score: 80, is_below_test_standard: true}
+        - {pupil_id: p1, subject_id: e, score_window: past_3_months, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: m, score_window: past_year, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: m, score_window: past_6_months, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: m, score_window: past_3_months, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: e, score_window: past_year, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: e, score_window: past_6_months, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+        - {pupil_id: p2, subject_id: e, score_window: past_3_months, has_evidence: false, n_answered: 0, last_evidence_date: null, scaled_score: null, is_below_test_standard: null}
+
+  - name: test_fct_sats_score_default_as_of_date
+    description: >
+      Without `sats_as_of_date`, the score is as of the latest answered_date in
+      int_pupil_subject_daily (2026-06-01, a non-eligible survey answer here), not the wall
+      clock, so the 2026-01-15 answer falls outside the 91-day window.
+    model: fct_pupil_subject_sats_score
+    overrides:
+      vars:
+        sats_as_of_date: null
+        sats_score_windows:
+          - {name: past_3_months, days: 91, is_default: true}
+    given:
+      - input: ref('dim_pupils')
+        rows:
+          - {pupil_id: p1, is_deleted: false}
+      - input: ref('dim_subjects')
+        rows:
+          - {subject_id: m, subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false, is_scoreable: true}
+      - input: ref('int_pupil_subject_daily')
+        rows:
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-01-15", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 5, n_answered: 10, n_correct: 0}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-06-01", has_sitting: true, session_type: summative_assessment, sitting_style: survey, year_group_at_sitting: 5, n_answered: 10, n_correct: 10}
+      - input: ref('ks2_scaled_score_tests')
+        rows:
+          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
+      - input: ref('ks2_scaled_score_conversion')
+        rows: []
+    expect:
+      rows:
+        - {pupil_id: p1, as_of_date: "2026-06-01", window_start_date: "2026-03-03", has_evidence: false, scaled_score: null}
+
+  - name: test_fct_sats_score_eligibility_and_conversion
+    description: >
+      README worked example. Only known, non-survey summative or mock/entrance sittings at year
+      group 1–6 count: summative 30/40 plus mock 14/15 gives 44 of 55 maths questions → 80% →
+      mark 88 of 110 → 108 on the 2026 table (the 2025 row is ignored); the survey, year 7 and
+      no-sitting rows are excluded. 0 of 10 English questions → reading mark 0, which has no
+      scaled score → 80 with is_below_test_standard, and low evidence (10 < 20).
+    model: fct_pupil_subject_sats_score
+    overrides:
+      vars:
+        sats_as_of_date: "2026-03-05"
+        sats_score_windows:
+          - {name: past_year, days: 365, is_default: true}
+    given:
+      - input: ref('dim_pupils')
+        rows:
+          - {pupil_id: p1, is_deleted: false}
+      - input: ref('dim_subjects')
+        rows:
+          - {subject_id: m, subject_name: Maths, ks2_subject_code: maths, is_proxy_paper: false, is_scoreable: true}
+          - {subject_id: e, subject_name: English, ks2_subject_code: reading, is_proxy_paper: true, is_scoreable: true}
+      - input: ref('int_pupil_subject_daily')
+        rows:
+          # Counted
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 6, n_answered: 40, n_correct: 30}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", has_sitting: true, session_type: mock_session, sitting_style: adaptive, year_group_at_sitting: 6, n_answered: 15, n_correct: 14}
+          - {pupil_id: p1, subject_id: e, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 6, n_answered: 10, n_correct: 0}
+          # Not counted
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: survey, year_group_at_sitting: 6, n_answered: 10, n_correct: 0}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", has_sitting: true, session_type: summative_assessment, sitting_style: fixed_question, year_group_at_sitting: 7, n_answered: 10, n_correct: 0}
+          - {pupil_id: p1, subject_id: m, answered_date: "2026-03-05", has_sitting: false, n_answered: 10, n_correct: 0}
+      - input: ref('ks2_scaled_score_tests')
+        rows:
+          - {test_year: 2025, subject_code: maths, max_raw_score: 110}
+          - {test_year: 2026, subject_code: maths, max_raw_score: 110}
+          - {test_year: 2026, subject_code: reading, max_raw_score: 50}
+      - input: ref('ks2_scaled_score_conversion')
+        rows:
+          - {test_year: 2025, subject_code: maths, raw_score: 88, scaled_score: 105}
+          - {test_year: 2026, subject_code: maths, raw_score: 88, scaled_score: 108}
+          - {test_year: 2026, subject_code: reading, raw_score: 0, scaled_score: null}
+    expect:
+      rows:
+        - {subject_id: m, n_answered: 55, n_correct: 44, ks2_subject_code: maths, is_proxy_paper: false, conversion_table_year: 2026, equivalent_raw_mark: 88, scaled_score: 108, is_below_test_standard: false, is_low_evidence: false}
+        - {subject_id: e, n_answered: 10, n_correct: 0, ks2_subject_code: reading, is_proxy_paper: true, conversion_table_year: 2026, equivalent_raw_mark: 0, scaled_score: 80, is_below_test_standard: true, is_low_evidence: true}
