@@ -8,16 +8,25 @@
     is left-joined onto it. A pupil-subject with no eligible answers in a window keeps its row,
     with has_evidence = false and a null score: "no score yet", not an invented one.
 
-    as_of_date: the var `sats_as_of_date` ('YYYY-MM-DD') if set, so a score can be recomputed
-    as it stood on any date; otherwise the latest score_date in fct_pupil_subject_sats_score_daily.
-    Never the wall clock, so two runs on the same data give the same rows.
+    Method:
+      1. Eligible daily counts from int_pupil_subject_daily (repeat answers already
+         deduplicated): known sitting; non-survey summative, mock or entrance exam; year
+         group 1–6. Only scoreable subjects reach the spine, so Wellbeing and Screeners drop out.
+      2. Exact window sums: a window of N days covers answers on as_of_date − N + 1 ..
+         as_of_date, so evidence older than the window drops out rather than being carried
+         forward.
+      3. Pooled % correct → equivalent raw mark on the subject's (proxy) KS2 paper → GOV.UK
+         scaled score for `ks2_reference_year`. Marks with no scaled score (working below the
+         test standard) are reported as 80 with is_below_test_standard.
 
-    Exact window sums: a window of N days covers eligible answers on as_of_date − N + 1 ..
-    as_of_date, summed from int_pupil_subject_eligible_daily. Evidence older than the window
-    drops out rather than being carried forward. Conversion is the same as the daily fact's.
+    as_of_date (point-in-time): the var `sats_as_of_date` ('YYYY-MM-DD') if set, so a score
+    can be recomputed as it stood on any date; otherwise the latest answered_date in
+    int_pupil_subject_daily. Never the wall clock, so two runs on the same data give the
+    same rows.
 
     A table, rebuilt each run. It reads at most max_window days of daily counts (one row per
-    pupil × subject × active day), never responses, and writes pupils × subjects × windows rows.
+    pupil × subject × day × sitting context), never responses, and writes
+    pupils × subjects × windows rows.
 -#}
 
 {%- set windows = var('sats_score_windows') -%}
@@ -28,7 +37,7 @@
     {%- set as_of_date = "date '" ~ as_of_var ~ "'" -%}
 {%- else -%}
     {%- set as_of_date -%}
-        (select max(score_date) from {{ ref('fct_pupil_subject_sats_score_daily') }})
+        (select max(answered_date) from {{ ref('int_pupil_subject_daily') }})
     {%- endset -%}
 {%- endif -%}
 
@@ -54,6 +63,7 @@ subjects as (
 
 ),
 
+-- Eligible answers inside the longest window. Summed over the sitting context below.
 eligible_daily as (
 
     select
@@ -62,9 +72,15 @@ eligible_daily as (
         answered_date,
         n_answered,
         n_correct
-    from {{ ref('int_pupil_subject_eligible_daily') }}
+    from {{ ref('int_pupil_subject_daily') }}
     where
-        answered_date > date_sub({{ as_of_date }}, interval {{ max_window_days }} day)
+        has_sitting
+        and (
+            (session_type = 'summative_assessment' and sitting_style != 'survey')
+            or session_type in ('mock_session', 'entrance_exam')
+        )
+        and year_group_at_sitting between 1 and 6
+        and answered_date > date_sub({{ as_of_date }}, interval {{ max_window_days }} day)
         and answered_date <= {{ as_of_date }}
 
 ),
@@ -166,9 +182,15 @@ scored as (
     select
         with_evidence.*,
         ks2_tests.max_raw_score,
+        -- NUMERIC keeps exact halves exact, so round() (halves away from zero) is deterministic.
         -- Null when there is no evidence (n_answered = 0).
-        {{ equivalent_raw_mark('with_evidence.n_correct', 'with_evidence.n_answered', 'ks2_tests.max_raw_score') }}
-            as equivalent_raw_mark
+        cast(
+            round(
+                cast(with_evidence.n_correct * ks2_tests.max_raw_score as numeric)
+                / nullif(with_evidence.n_answered, 0)
+            )
+            as int64
+        ) as equivalent_raw_mark
     from with_evidence
     -- Left join, so a missing conversion table can't drop spine rows (not_null tests catch it).
     left join ks2_tests

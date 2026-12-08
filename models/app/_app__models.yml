@@ -25,8 +25,7 @@ models:
 
       **Narrow on purpose.** Only what the app displays: the score, its dates, and the flags
       that change how it is shown. Window bounds, answer counts, % correct, raw marks and the
-      conversion table year stay in the mart for analysts; dated history stays in
-      `fct_pupil_subject_sats_score_daily`.
+      conversion table year stay in the mart for analysts.
 
 
       **Postgres.** Flat, no nested or repeated fields, no floating-point columns. Types map
