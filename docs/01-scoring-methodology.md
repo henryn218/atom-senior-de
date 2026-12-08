@@ -85,15 +85,17 @@ scaled_score        = conversion[reference_year, ks2_subject_code, equivalent_ra
 
 ## 5. Coverage and confidence
 
-"Every pupil, in every subject" includes pupils with no evidence (DQ #12). The output therefore has one row per pupil × scoreable subject, built from `dim_pupils` crossed with `dim_subjects` (`where is_scoreable`) rather than from the responses:
+How much a score can be trusted depends on how many eligible questions are behind it:
 
 | Situation | `scaled_score` | Flags |
 |---|---|---|
 | ≥ 20 eligible questions in the window | from the table | none |
 | 1–19 eligible questions | from the table | `is_low_evidence = true` |
-| No eligible questions in the window | null | `has_evidence = false` |
+| No eligible questions in the window | no row | |
 
-The threshold of 20 is a judgement and is set by a dbt var. Below about 20 questions, one question moves the % by 5 points or more, which is several scaled points. `n_answered` and `n_correct` are output alongside the score, so consumers can apply their own threshold. A pupil with no evidence gets a null rather than an imputed score: inventing 100 for an inactive pupil would be worse than saying "unknown".
+The threshold of 20 is a judgement and is set by a dbt var. Below about 20 questions, one question moves the % by 5 points or more, which is several scaled points. `n_answered` and `n_correct` are output alongside the score, so consumers can apply their own threshold. A pupil with no evidence gets no score rather than an imputed one: inventing 100 for an inactive pupil would be worse than saying "unknown".
+
+"Every pupil, in every subject" includes pupils with no evidence (DQ #12). **Today they have no row**: the fact has rows only on days with eligible answers, and the app table is built from the fact alone, so a pupil-subject with no evidence is simply absent. The intended design is one app row per pupil × scoreable subject, built from `dim_pupils` crossed with `dim_subjects` (`where is_scoreable`) and left-joined to the fact, with a null score and `has_evidence = false` where there is none. Both dimensions are already built for this; the join is under [What I'd do next](../README.md#what-id-do-next).
 
 ## 6. Assumptions this rests on
 
