@@ -5,7 +5,7 @@ This is the second task in the brief: build the tables between the raw data and 
 | Requirement | Where it is covered |
 |---|---|
 | **Re-runnable:** two runs give the same result | [Re-runnability and incremental design](#re-runnability-and-incremental-design) |
-| **Point-in-time:** a score can be recomputed as it stood on any date | [Audit trail](#audit-trail-versions-not-overwrites), and point-in-time in [Step 1, section 7](01-scoring-methodology.md#7-how-it-fits-the-table-design) |
+| **Point-in-time:** a score can be recomputed as it stood on any date | [Audit trail](#audit-trail-versions-not-overwrites), and `fct_pupil_subject_sats_score` rebuilt for any `sats_as_of_date` ([Step 1, section 7](01-scoring-methodology.md#7-how-it-fits-the-table-design)) |
 | **Scale:** `responses` grows past 100m rows | [Scaling to production volumes](#scaling-to-production-volumes) |
 | **App-DB ready:** outputs move into the production database | `app_pupil_subject_sats_score` in [Models](#models): flat, explicit types, enforced contract, stable key |
 
@@ -50,13 +50,13 @@ flowchart LR
     end
 
     subgraph marts["marts"]
-        fct["fct_pupil_subject_sats_score_daily<br/>running-window SATs scores"]
+        fct_a["fct_pupil_subject_sats_score<br/>every pupil × subject × window, as of a date"]
         dim_p[dim_pupils]
         dim_s[dim_subjects]
     end
 
     subgraph app["app (contract enforced)"]
-        app_s["app_pupil_subject_sats_score<br/>latest score per pupil × subject"]
+        app_s["app_pupil_subject_sats_score<br/>current score, every pupil × subject"]
     end
 
     r --> stg_r
@@ -70,20 +70,21 @@ flowchart LR
     stg_p --> int_re
     int_re --> int_d
 
-    int_d --> fct
-    sd_map --> fct
-    sd_tests --> fct
-    sd_conv --> fct
+    int_d --> fct_a
+    dim_p --> fct_a
+    dim_s --> fct_a
+    sd_tests --> fct_a
+    sd_conv --> fct_a
 
     stg_p --> dim_p
     stg_s --> dim_p
     stg_c --> dim_s
     sd_map --> dim_s
 
-    fct --> app_s
+    fct_a --> app_s
 ```
 
-Edges follow the `ref()`s in the SQL. The score path runs down the middle: responses are enriched and versioned, collapsed to daily counts per pupil and subject, summed over trailing windows and converted with the GOV.UK tables, then cut down to the latest headline score for the app. The dimensions are built from staging and seeds, not from responses, so they stay cheap to rebuild. Nothing in `app/` reads below `marts/`.
+Edges follow the `ref()`s in the SQL. The score path runs down the middle: responses are enriched and versioned, collapsed to daily counts per pupil and subject, then filtered to eligible answers, summed over trailing windows as of one date and converted with the GOV.UK tables in `fct_pupil_subject_sats_score`. That mart joins the sums onto a pupil × subject spine from the dimensions, so every pupil has a row, and the app table is its headline window. The dimensions are built from staging and seeds, not from responses, so they stay cheap to rebuild. Nothing in `app/` reads below `marts/`.
 
 ## Models
 
@@ -92,12 +93,12 @@ Edges follow the `ref()`s in the SQL. The score path runs down the middle: respo
 | `int_responses_enriched` | intermediate | one row per **version** of a response (`response_version_id`); `not is_superseded` gives one row per `response_id` | incremental (`insert_overwrite`), partitioned daily on `answered_at`, clustered on `pupil_id`, `subject_id` | Left-joins every response to its sitting, course hierarchy and pupil. Keeps an audit trail: a corrected response is soft-deleted (`is_superseded`) and a new version is inserted, never overwritten (see "Audit trail" below). Enrichment only: it keeps repeat answers and responses with no sitting (`has_sitting = false`), and does not filter soft deletes. Those decisions are made in marts. The sitting's `session_type` replaces the responses' constant `MOCK_TEST`. |
 | `int_pupil_subject_daily` | intermediate | one row per pupil × subject × `answered_date` × sitting context (`has_sitting`, `session_type`, `sitting_style`, `year_group_at_sitting`) | incremental (`insert_overwrite`), partitioned daily on `answered_date`, clustered on `pupil_id`, `subject_id` | Daily counts from the **believed** responses only: current versions (`not is_superseded`) whose sitting and pupil aren't soft-deleted. **Deduplicated** (DQ #1): `n_answered`, `n_attempted` (excludes no-attempts) and `n_correct` count only the latest answer per (`session_id`, `question_id`), on the day it was given; `n_responses` counts every believed response. The sitting context is kept in the grain so marts can apply eligibility rules. Rewrites `sitting_lookback_days` (default 60) days per run, so a late re-answer can demote an earlier one; holds no history, so `--full-refresh` is safe. |
 | `atom_subject_ks2_paper` | seed | one row per Atom subject | seed | The subject → KS2 paper proxy mapping (see [Assumptions](../README.md#assumptions)). Wellbeing and Screeners have a null paper and are not scored. |
-| `fct_pupil_subject_sats_score_daily` | mart | one row per pupil × subject × `score_date` × `score_window` | incremental (`insert_overwrite`), partitioned daily on `score_date`, clustered on `pupil_id`, `subject_id` | **The SATs score.** Running sums of the eligible daily counts over each trailing window (`past_year`, the default; `past_6_months`; `past_3_months`), on every day the pupil answered eligible questions in the subject. Pooled % correct → equivalent raw mark → 2026 GOV.UK scaled score, with `is_default_window`, `is_proxy_paper`, `is_below_test_standard` and `is_low_evidence` flags. |
-| `app_pupil_subject_sats_score` | app | one row per pupil × subject | table, contract enforced | **What the web app reads.** The latest headline-window (`past_year`) score per pupil and subject from the fact: `scaled_score`, its `score_date`, and the `is_below_test_standard`, `is_low_evidence` and `is_proxy_paper` display flags. Narrow and flat for the Postgres app DB (text / integer / date / boolean), keyed on a stable `pupil_subject_sats_score_id` for upserts. No row means no eligible evidence yet. History and method columns stay in the fact. |
+| `fct_pupil_subject_sats_score` | mart | one row per non-deleted pupil × scoreable subject × `score_window`, as of `as_of_date` | table | **The SATs score for every pupil, in every subject.** A spine of `dim_pupils` × `dim_subjects` (`is_scoreable`) × windows (`past_year`, the default; `past_6_months`; `past_3_months`). Eligible daily counts are summed exactly over each window ending `as_of_date`, left-joined on, and converted: pooled % correct → equivalent raw mark → 2026 GOV.UK scaled score, with `is_proxy_paper`, `is_below_test_standard` and `is_low_evidence` flags. No evidence gives `has_evidence = false` and a null score. `as_of_date` is the var `sats_as_of_date`, or the latest `answered_date` loaded. |
+| `app_pupil_subject_sats_score` | app | one row per non-deleted pupil × scoreable subject (always) | table, contract enforced | **What the web app reads.** The headline-window (`past_year`) rows of `fct_pupil_subject_sats_score`: `as_of_date`, `has_evidence`, `scaled_score` (null when there is no evidence: "no score yet"), `last_evidence_date`, and the `is_below_test_standard`, `is_low_evidence` and `is_proxy_paper` display flags. Narrow and flat for the Postgres app DB (text / integer / date / boolean), keyed on a stable `pupil_subject_sats_score_id` for upserts. A singular test fails the build if any pupil × subject is missing. Method columns stay in the mart. |
 | `dim_pupils` | mart | one row per `pupil_id` (every pupil, active or not) | table | The pupil side of the "every pupil" spine (DQ #12). Current state only: `has_sittings`, `n_sittings`, first and last sitting times, and `latest_year_group` (latest non-entrance-exam sitting with a year group of 1–13; DQ #6, #14). Summarised from sittings, not responses, so it stays cheap to rebuild. Not for point-in-time logic: use `year_group_at_sitting`. |
 | `dim_subjects` | mart | one row per `subject_id` | table | Atom subjects from the course hierarchy, with `ks2_subject_code`, `is_proxy_paper` and `is_scoreable` from `atom_subject_ks2_paper`, plus question, topic and subtopic counts. A test fails the build if a new subject has no mapping. |
 
-**Dimensions: why only these two.** `dim_pupils` and `dim_subjects` are the spine for "every pupil, in every subject": the fact only has rows where there is evidence, so a row for every pupil × scoreable subject, including pupils with no evidence, has to come from the dimensions. Today the app table reads only the fact, so pupils with no evidence have no row yet (DQ #12); crossing the two dims and left-joining the fact is the next step (see [What I'd do next](../README.md#what-id-do-next)). `dim_subjects` also checks the subject mapping: a test fails the build if a new subject has no KS2 paper. Session type gets no dimension: it is a three-value code with no attributes of its own, so it stays on the facts. A `dim_questions` (topic and subtopic) would help topic-level marts beyond SATs, but nothing needs it yet (see [What I'd do next](../README.md#what-id-do-next)). The dims aren't copied into `app/`: the production DB has its own pupils table, so the app table denormalises the attributes it needs (`subject_name`, `is_proxy_paper`) onto each score row.
+**Dimensions: why only these two.** `dim_pupils` and `dim_subjects` are the spine for "every pupil, in every subject": evidence exists only where pupils answered, so a row for every pupil × scoreable subject, including pupils with no evidence (DQ #12), has to come from the dimensions. `fct_pupil_subject_sats_score` crosses them (non-deleted pupils, scoreable subjects) and left-joins the evidence. `dim_subjects` also checks the subject mapping: a test fails the build if a new subject has no KS2 paper. Session type gets no dimension: it is a three-value code with no attributes of its own, so it stays on the facts. A `dim_questions` (topic and subtopic) would help topic-level marts beyond SATs, but nothing needs it yet (see [What I'd do next](../README.md#what-id-do-next)). The dims aren't copied into `app/`: the production DB has its own pupils table, so the app table denormalises the attributes it needs (`subject_name`, `is_proxy_paper`) onto each score row.
 
 ## Point-in-time and idempotency
 
@@ -140,12 +141,8 @@ This gives the table **two time axes**. `answered_at` is event time: when the pu
 - **Changes outside the window wait for a backfill.** Staging changes to days older than the window aren't picked up by a normal run. That covers late responses, corrected history, and changes to sittings, pupils or the hierarchy. Run a backfill (below) for those days.
 - **Full refresh is blocked.** A `--full-refresh` would rebuild from staging and discard every superseded version, so the model sets `full_refresh: false` and dbt ignores the flag. To rebuild deliberately, accepting the loss of history (for example after a schema change, since `on_schema_change` is `fail`), pass both: `dbt build -s int_responses_enriched --full-refresh --vars '{allow_audit_full_refresh: true}'`.
 - **`int_pupil_subject_daily`** rewrites `sitting_lookback_days` (default 60) days before its own latest `answered_date`, longer than the longest sitting (47 days, DQ #9), because a new answer can make an answer given earlier in the same sitting no longer the latest. It reads responses from a further 60 days back so every sitting touching a rewritten day is ranked on its full history. Verified: a rerun and a full-range backfill both left it at 1,596 rows, with the reconciliation test passing (`n_responses` = believed responses; `n_answered` = distinct believed (`session_id`, `question_id`)).
-- **`fct_pupil_subject_sats_score_daily`** is a pure function of the daily counts and the vars. A change to day d's counts moves every score from d to d + 364 (the longest window), so:
-  - a normal run rewrites from `sitting_lookback_days` before its own latest `score_date`, matching the daily model's rewrite;
-  - a backfill of `[start, end]` rewrites `[start − 60, end + 60 + 364]`;
-  - both read daily counts from a further 364 days back, so every running sum sees its whole window.
-  Verified: a rerun, a full-range backfill and a `--full-refresh` all left it at 3,927 rows (1,309 pupil-subject-days × 3 windows), with every test passing.
-- **Known limitation (daily counts and scores):** `insert_overwrite` replaces only the days that have output rows. If every believed response on a day were later superseded or soft-deleted, that day would keep its old counts, and the fact would keep that day's old scores. Across all pupils that is very unlikely. The fix is static `partitions` (the window's full day list), so empty days are cleared too.
+- **`fct_pupil_subject_sats_score`** is a table rebuilt in full each run. It is a pure function of `as_of_date`, the daily counts and the vars, and `as_of_date` comes from the data (or a var), never the clock, so reruns give the same rows. Verified: 3,630 rows (242 pupils × 5 subjects × 3 windows), and builds with and without `sats_as_of_date`.
+- **Known limitation (daily counts):** `insert_overwrite` replaces only the days that have output rows. If every believed response on a day were later superseded or soft-deleted, that day would keep its old counts, and the scores would still count them. Across all pupils that is very unlikely. The fix is static `partitions` (the window's full day list), so empty days are cleared too.
 - **Known risk:** a response with a far-future `answered_at`, such as a clock error, would move the window anchor (`max(answered_at)`) forward. Later runs would then stop reprocessing recent days. See [What I'd do next](../README.md#what-id-do-next).
 
 ### Backfilling corrected history
@@ -167,5 +164,5 @@ uv run dbt build -s int_responses_enriched+ \
 - **`int_responses_enriched`** is partitioned by day on `answered_at`, so marts that filter on an answer-date range read only those partitions. It is clustered on `pupil_id`, `subject_id`, the keys the scoring marts group and filter by. Incremental runs read only the lookback window of responses. The three dimension tables are small (at most about 10k rows) and are read in full.
 - **Versioning cost.** Each run reads the window's partitions from the table as well as from staging, and compares one `record_hash` per response. Corrections are rare, so the table grows by roughly one row per correction, not per run. Consumers filter `not is_superseded`. If superseded rows ever became a large share of the table, add `is_superseded` as a third cluster key.
 - **Limitation: the source isn't partitioned.** `de_raw.responses` has no partitioning or clustering (checked with `bq show`), so even an incremental run scans the source in full. At production scale it should be partitioned on `answered_at`, and then the window filter would prune it too.
-- **Daily counts are the scaling step.** The scoring fact never touches responses: it reads `int_pupil_subject_daily`, at most one row per pupil × subject × day × sitting context, however many questions were answered. An incremental run reads about 60 + 364 days of those daily rows (partition-pruned on `answered_date`) and rewrites about 60 days of scores. Its output grows with pupil-subject active days × 3 windows, not with `responses`.
+- **Daily counts are the scaling step.** The score mart never touches responses: it reads `int_pupil_subject_daily`, at most one row per pupil × subject × day × sitting context, however many questions were answered, and only the longest window (365 days) of it, pruned on `answered_date` when `sats_as_of_date` is set. Its output is pupils × scoreable subjects × windows rows, bounded by the number of pupils, not by `responses`. The app table reads only its default-window rows.
 - **Deduplication** ("latest answer per (`session_id`, `question_id`)") needs a sitting's full history, which is why `int_pupil_subject_daily` uses a 60-day `sitting_lookback_days` rather than the 3-day `responses_lookback_days`. Both reads prune on `int_responses_enriched`'s `answered_at` partitions.

@@ -52,7 +52,7 @@ data_tests:
 vars:
   # Incremental windows for daily-partitioned models (see README, "Point-in-time and idempotency").
   responses_lookback_days: 3     # int_responses_enriched: days before the latest loaded day to reprocess
-  sitting_lookback_days: 60      # int_pupil_subject_daily and the score fact: covers the longest sitting (47 days, DQ #9)
+  sitting_lookback_days: 60      # int_pupil_subject_daily: covers the longest sitting (47 days, DQ #9)
 
   # SATs scoring (README, "SATs scaling method").
   # Trailing windows each pupil-subject is scored over; exactly one must be the default.
@@ -61,5 +61,7 @@ vars:
     - {name: past_year, days: 365, is_default: true}
     - {name: past_6_months, days: 182, is_default: false}
     - {name: past_3_months, days: 91, is_default: false}
+  # Day every score is as of ('YYYY-MM-DD'); unset = the latest answered_date loaded.
+  sats_as_of_date: null
   ks2_reference_year: 2026       # GOV.UK conversion table year used for every score
   sats_low_evidence_threshold: 20  # fewer eligible answers than this in a window sets is_low_evidence
