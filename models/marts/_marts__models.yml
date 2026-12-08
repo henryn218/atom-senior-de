@@ -61,12 +61,16 @@ models:
           - not_null
           - relationships:
               arguments:
-                to: ref('stg_de_raw__pupils')
+                to: ref('dim_pupils')
                 field: pupil_id
       - name: subject_id
         description: Atom subject, from the course hierarchy. Cluster key.
         data_tests:
           - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_subjects')
+                field: subject_id
       - name: subject_name
         description: Human-readable Atom subject name (1:1 with `subject_id`).
         data_tests:
@@ -150,6 +154,117 @@ models:
           - not_null
       - name: is_low_evidence
         description: True when `n_answered` is below the var `sats_low_evidence_threshold` (default 20).
+        data_tests:
+          - not_null
+
+  - name: dim_pupils
+    description: >
+      One row per pupil: every pupil in `de_raw.pupils`, including the 61 with no activity
+      (DQ #12), so "every pupil" can be covered by crossing this with `dim_subjects`.
+
+
+      **Type-1 (current state).** The activity and year-group columns are as of the latest
+      build, for display and filtering only. Point-in-time and scoring logic use
+      `year_group_at_sitting` on the facts. `pupils` has no timestamps, so changes to
+      `is_deleted` can't be dated (a snapshot is a follow-up).
+
+
+      **From sittings only.** Activity is summarised from `assessment_sittings` (small, slow
+      growing), not responses, so the full rebuild stays cheap as responses grow. Deleted
+      sittings are ignored. Response-level evidence lives in `fct_pupil_subject_sats_score_daily`.
+    data_tests:
+      - dbt_utils.equal_rowcount:
+          arguments:
+            compare_model: ref('stg_de_raw__pupils')
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "has_sittings = (n_sittings > 0)"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "first_sitting_at <= last_sitting_at"
+          config:
+            where: "has_sittings"
+    columns:
+      - name: pupil_id
+        description: Primary key.
+        data_tests:
+          - unique
+          - not_null
+      - name: is_deleted
+        description: Soft-delete flag from `pupils`. Not filtered here; consumers decide.
+        data_tests:
+          - not_null
+      - name: has_sittings
+        description: True if the pupil has at least one non-deleted sitting. False for pupils with no activity (DQ #12).
+        data_tests:
+          - not_null
+      - name: n_sittings
+        description: Number of non-deleted sittings. 0 when there are none.
+        data_tests:
+          - not_null
+      - name: first_sitting_at
+        description: Time of the pupil's earliest sitting (`coalesce(started_at, finished_at)`, DQ #7). Null if no sittings.
+      - name: last_sitting_at
+        description: Time of the pupil's most recent sitting (`coalesce(started_at, finished_at)`). Null if no sittings.
+      - name: latest_year_group
+        description: >
+          Year group at the pupil's most recent sitting that is not an entrance exam and has a UK
+          year group (1–13). Entrance exams are skipped because they are mostly recorded as Year
+          11, 14 or 15 (DQ #6, #14). Current state only: not for point-in-time logic. Null if no
+          such sitting.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+                max_value: 13
+      - name: latest_year_group_at
+        description: Time of the sitting `latest_year_group` was taken from, so consumers can see how stale it is.
+
+  - name: dim_subjects
+    description: >
+      One row per Atom subject, from the course hierarchy, with the KS2 paper whose GOV.UK
+      conversion table scales it (seed `atom_subject_ks2_paper`). Crossed with `dim_pupils`
+      (`where is_scoreable`) it gives the pupil × subject spine for "every pupil, in every
+      subject". The relationship test on `subject_name` fails the build if a new Atom subject
+      appears without a mapping, so it can't silently go unscored.
+    columns:
+      - name: subject_id
+        description: Primary key. Atom subject id from the course hierarchy.
+        data_tests:
+          - unique
+          - not_null
+      - name: subject_name
+        description: Human-readable subject name. 1:1 with `subject_id`; the key the mapping seed joins on.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('atom_subject_ks2_paper')
+                field: subject_name
+      - name: ks2_subject_code
+        description: KS2 test used for scaling (`gps`, `reading` or `maths`). Null when the subject isn't scored (Wellbeing, Screeners).
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('ks2_scaled_score_tests')
+                field: subject_code
+      - name: is_proxy_paper
+        description: True when the KS2 test stands in for a subject without its own test (all scored subjects but Maths). Null when not scored.
+      - name: is_scoreable
+        description: True when the subject has a KS2 paper (`ks2_subject_code is not null`) and so gets a SATs score.
+        data_tests:
+          - not_null
+      - name: n_questions
+        description: Questions in the subject in the course hierarchy.
+        data_tests:
+          - not_null
+      - name: n_topics
+        description: Distinct topics in the subject.
+        data_tests:
+          - not_null
+      - name: n_subtopics
+        description: Distinct subtopics in the subject.
         data_tests:
           - not_null
 
@@ -258,3 +373,25 @@ unit_tests:
       rows:
         - {subject_id: m, ks2_subject_code: maths, is_proxy_paper: false, conversion_table_year: 2026, equivalent_raw_mark: 88, scaled_score: 108, is_below_test_standard: false, is_low_evidence: false, is_default_window: true}
         - {subject_id: e, ks2_subject_code: reading, is_proxy_paper: true, conversion_table_year: 2026, equivalent_raw_mark: 0, scaled_score: 80, is_below_test_standard: true, is_low_evidence: true, is_default_window: true}
+
+  - name: test_dim_pupils_latest_year_group_and_inactive_pupils
+    description: >
+      p1's latest sittings are an entrance exam (Year 11), a Year 14 sitting and a deleted
+      sitting; none sets the year group, so it comes from the earlier Year 5 summative sitting.
+      A null started_at falls back to finished_at. p2 has no sittings and is still listed.
+    model: dim_pupils
+    given:
+      - input: ref('stg_de_raw__pupils')
+        rows:
+          - {pupil_id: p1, is_deleted: false}
+          - {pupil_id: p2, is_deleted: false}
+      - input: ref('stg_de_raw__assessment_sittings')
+        rows:
+          - {session_id: s1, pupil_id: p1, session_type: summative_assessment, year_group_at_sitting: 5, is_deleted: false, started_at: null, finished_at: "2026-03-01 10:00:00"}
+          - {session_id: s2, pupil_id: p1, session_type: entrance_exam, year_group_at_sitting: 11, is_deleted: false, started_at: "2026-09-02 10:00:00"}
+          - {session_id: s3, pupil_id: p1, session_type: summative_assessment, year_group_at_sitting: 14, is_deleted: false, started_at: "2026-09-03 10:00:00"}
+          - {session_id: s4, pupil_id: p1, session_type: summative_assessment, year_group_at_sitting: 6, is_deleted: true, started_at: "2026-09-04 10:00:00"}
+    expect:
+      rows:
+        - {pupil_id: p1, has_sittings: true, n_sittings: 3, first_sitting_at: "2026-03-01 10:00:00", last_sitting_at: "2026-09-03 10:00:00", latest_year_group: 5, latest_year_group_at: "2026-03-01 10:00:00"}
+        - {pupil_id: p2, has_sittings: false, n_sittings: 0, first_sitting_at: null, last_sitting_at: null, latest_year_group: null, latest_year_group_at: null}
