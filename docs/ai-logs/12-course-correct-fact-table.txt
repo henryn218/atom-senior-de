@@ -1,0 +1,517 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ The brief specifically says a score for every pupil in every subject, but the 
+  current fact table and app table do not do this, they drop pupils with no     
+  scores, and subjects where pupils have not sat assessments. Address this      
+  issue such that the brief is definitely met                                   
+
+  Searched for 1 pattern, read 8 files, ran 1 shell command (ctrl+o to expand)
+
+⏺ Answered Claude's questions:
+  ⎿  · About 61 pupils have no activity at all, and others have no eligible 
+     answers in some subjects. The brief asks for an 80–120 score for every 
+     pupil in every subject. What score should those pupil-subjects get? → 
+     Explicit null row
+     · Wellbeing and Screeners have no meaningful correct/incorrect answers. 
+     Should 'every subject' include them? → Exclude, document (Recommended)
+
+  Listed 1 directory (ctrl+o to expand)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: 
+     ~/.claude/plans/the-brief-specifically-says-recursive-garden.md · /plan to 
+     edit
+     Plan: a SATs score row for every pupil in every subject
+
+     Context
+
+     The brief asks for "a SATs score for every pupil, in every subject". Today:
+     - fct_pupil_subject_sats_score_daily only has rows on days when a pupil
+       answered eligible questions in a subject.
+     - app_pupil_subject_sats_score is the latest of those rows. It therefore
+       drops the 61 inactive pupils (DQ #12), every pupil-subject with no
+       eligible answers, and it carries forward scores whose window has aged
+       out.
+
+     The README already lists the fix under "What I'd do next" (docs/01 §5 and
+     README line 101). This change builds it.
+
+     Decisions (confirmed with the user):
+     - A pupil-subject with no eligible evidence gets an explicit row with a 
+       null score and has_evidence = false. No imputed value. This matches
+       docs/01: an invented score is worse than "unknown".
+     - "Every subject" means every scoreable subject (dim_subjects.is_scoreable,
+       5 subjects). Wellbeing and Screeners stay out (DQ #13). A test makes
+       sure every scoreable subject is covered.
+     - "Every pupil" means every non-deleted pupil in dim_pupils (no pupil is
+       deleted today, so this is all 242). Deleted pupils' answers are already
+       excluded upstream.
+
+     Design
+
+     int_pupil_subject_daily ─► int_pupil_subject_eligible_daily (NEW view)
+                                    ├─► fct_pupil_subject_sats_score_daily   
+     (history; rows only on active days, as now)
+                                    └─► fct_pupil_subject_sats_score (NEW) ◄── 
+     dim_pupils × dim_subjects × windows (spine)
+                                              └─► app_pupil_subject_sats_score 
+     (now complete)
+
+     1. New models/intermediate/int_pupil_subject_eligible_daily.sql (view)
+
+     - Move the existing pupil_subject_daily filter and the eligible_daily CTE
+       out of the daily fact, unchanged: the eligibility rules (known sitting;
+       non-survey summative, mock or entrance exam; year group 1–6), the inner
+       join to atom_subject_ks2_paper on scoreable subjects, and the sum over
+       the sitting context.
+     - Grain: pupil × scoreable subject × answered_date. Columns: pupil_id, 
+       subject_id, subject_name, answered_date, ks2_subject_code, 
+       is_proxy_paper, n_answered, n_correct, plus a surrogate key.
+     - The eligibility rules then live in one place, shared by both facts.
+
+     2. Refactor fct_pupil_subject_sats_score_daily
+
+     - Read the new int model. The incremental read_filter on answered_date
+       stays as it is. Drop the moved CTEs.
+     - Output is unchanged. Check this by comparing row counts before and after
+       (bq show numRows).
+     - Add a macro macros/equivalent_raw_mark.sql for the round(cast(n_correct *
+       max_raw_score as numeric) / n_answered) expression, so both facts
+       convert the same way.
+
+     3. New mart models/marts/fct_pupil_subject_sats_score.sql (table)
+
+     - Grain: pupil × scoreable subject × score_window, as of as_of_date.
+       Complete by construction: non-deleted dim_pupils × dim_subjects where 
+       is_scoreable × windows (a windows CTE generated from the var
+       sats_score_windows).
+     - as_of_date: the var sats_as_of_date if it is set (point-in-time
+       recompute: --vars '{sats_as_of_date: 2026-06-30}'). Otherwise
+       max(score_date) from the daily fact. This keeps the build deterministic,
+       with no current_date.
+     - Window counts: sum the eligible daily counts where answered_date is
+       between as_of_date − days + 1 and as_of_date, for each window, and take
+       max(answered_date) as last_evidence_date. The read is bounded to
+       max_window − 1 days before as_of_date (partition-pruned when the var is a
+       literal). These are exact window sums, so aged-out evidence drops out
+       rather than being carried forward.
+     - Left join the counts onto the spine. Convert with ks2_scaled_score_tests
+       / ks2_scaled_score_conversion for ks2_reference_year, as the daily fact
+       does (ks2_subject_code, is_proxy_paper come from dim_subjects).
+     - Columns: pupil_subject_window_score_id (key on pupil, subject and
+       window), pupil_id, subject_id, subject_name, score_window, window_days, 
+       is_default_window, as_of_date, window_start_date, has_evidence, 
+       last_evidence_date, n_answered (0 when none), n_correct (0), pct_correct,
+       ks2_subject_code, is_proxy_paper, conversion_table_year, max_raw_score, 
+       equivalent_raw_mark, scaled_score, is_below_test_standard, 
+       is_low_evidence. The score-derived columns are null when has_evidence is
+       false. is_low_evidence is true (0 < threshold).
+
+     4. Rebuild models/app/app_pupil_subject_sats_score.sql from the new mart
+
+     - where is_default_window. One row per pupil × scoreable subject, always.
+     - Contract columns: pupil_subject_sats_score_id, pupil_id, subject_id, 
+       subject_name, as_of_date, has_evidence, scaled_score (nullable), 
+       last_evidence_date (nullable, replaces score_date), 
+       is_below_test_standard (nullable), is_low_evidence, is_proxy_paper.
+       Update constraints and descriptions to match: the app shows "no score
+       yet" when has_evidence is false.
+
+     5. Tests (in the folder YAMLs and tests/)
+
+     - Coverage, the brief's guarantee: a singular test
+       tests/assert_sats_score_covers_every_pupil_subject.sql. Every non-deleted
+       pupil × scoreable subject has exactly one app row, and the mart has
+       pupils × subjects × windows rows (anti-join plus count check). Failing
+       rows stay in BigQuery (store_failures: false).
+     - Mart: unique and not_null on the key, a unique combination of (pupil,
+       subject, window), and expression_is_true for has_evidence = (scaled_score
+       is not null), has_evidence = (n_answered > 0) and n_correct between 0 
+       and n_answered. Also an accepted range of 80–120, plus relationships to
+       dim_pupils and dim_subjects.
+     - App: relationships to dim_pupils and dim_subjects, and has_evidence = 
+       (scaled_score is not null).
+     - Unit tests (synthetic rows):
+       - New mart: a pupil with evidence; a pupil whose evidence is older than
+         91 days but within 365, so past_3_months is null and past_year is
+         scored; an inactive pupil, who gets null rows; a deleted pupil, who is
+         excluded; Wellbeing, which is excluded; a sats_as_of_date override.
+       - Move test_fct_sats_score_eligibility to the new int model. Repoint the
+         daily-fact unit tests' input to int_pupil_subject_eligible_daily.
+       - Rewrite the app unit test.
+
+     6. Docs
+
+     - README: overview (line 5), "What is built", DQ #12 decision, and the
+       Assumptions line on "every subject" (scoreable only, and why). Under
+       "What I'd do next" (line 101), remove the parts this change does. Keep: a
+       score-history app table, and accumulating as-of snapshots (incremental
+       on as_of_date) if the app needs dated history.
+     - docs/01-scoring-methodology.md §5 and §7 (lines ~96–119): describe the
+       coverage as built, and the as_of recompute.
+     - docs/02-models.md: requirements table, mermaid lineage, the models table
+       (new int and mart, app row), the "Dimensions" paragraph (line 100), and
+       incremental/scaling notes. The new mart is a full rebuild that reads ≤
+       365 days of daily eligible counts and never touches responses.
+
+     Execution
+
+     - New worktree ../atom-senior-de-feat-every-pupil-score on branch
+       feat/score-every-pupil-subject from main. Then uv sync, uv run dbt deps,
+       and copy .env.
+     - Commit in small steps: (1) int model and daily-fact refactor, (2) new
+       mart, (3) app rebuild and coverage test, (4) docs.
+     - Push and open a PR with gh pr create --base main. Do not merge.
+
+     Verification
+
+     - uv run dbt build: all tests and unit tests pass. Report the counts in the
+       PR.
+     - uv run sqlfluff lint models/ tests/.
+     - bq show numRows on the daily fact matches its row count before the
+       refactor.
+     - An aggregate-only check (needs the user's approval): select count(*), 
+       countif(has_evidence), count(distinct pupil_id), count(distinct 
+       subject_id) from app_pupil_subject_sats_score. Expected: 1,210 rows (242
+       × 5), 242 pupils, 5 subjects.
+     - Rerun dbt build -s fct_pupil_subject_sats_score+ with a sats_as_of_date
+       var and check it builds. Then rebuild without the var to restore the
+       default.
+
+  Ran 4 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ Baseline: 3,927 daily-fact rows. Now let me look at the intermediate YAML and
+  the existing tests.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now step 1: the eligible intermediate model, the macro, and the daily-fact
+  refactor.
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/m
+       odels/intermediate/int_pupil_subject_eligible_daily.sql)
+  ⎿  Wrote 103 lines to
+     ~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score
+     /models/intermediate/int_pupil_subject_eligible_daily.sql
+       1 {#-
+       2     Daily answer counts per pupil and scoreable subject that cou
+         nt towards a SATs score
+       3     (README, "SATs scaling method"). The one place the eligibili
+         ty rules live: both score
+       4     facts read this.
+       5 
+       6     Eligible: known sitting; non-survey summative, mock or entra
+         nce exam; year group 1–6.
+       7     Repeat answers are already deduplicated in int_pupil_subject
+     … +97 lines (~2 KB) (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/m
+       acros/equivalent_raw_mark.sql)
+  ⎿  Wrote 12 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -every-pupil-score/macros/equivalent_raw_mark.sql
+       1 {% macro equivalent_raw_mark(n_correct, n_answered, max_raw_scor
+         e) %}
+       2     {#-
+       3         The raw mark a pooled % correct would earn on a KS2 pape
+         r: round(n_correct / n_answered
+       4         × max_raw_score), halves away from zero. NUMERIC keeps e
+         xact halves exact, so the
+       5         rounding is deterministic. Null when n_answered is 0 or
+         null (no evidence).
+       6         Shared by both score facts so they convert identically.
+     … +6 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Tidy the "1-2." wording, then write the new mart.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/m
+       odels/marts/fct_pupil_subject_sats_score.sql)
+  ⎿  Wrote 248 lines to ~/workspace/github.com/henryn218/atom-senior-de-fea
+     t-every-pupil-score/models/marts/fct_pupil_subject_sats_score.sql
+      1 {#-
+      2     Projected KS2 SATs scaled score for every pupil, in every sco
+        reable subject, for each
+      3     trailing window, as of one date (README, "SATs scaling method
+        ").
+      4 
+      5     Grain: pupil × scoreable subject × score_window, as of as_of_
+        date. Complete by
+      6     construction: the rows come from a spine of every non-deleted
+         pupil (dim_pupils) × every
+     … +242 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/m
+       odels/app/app_pupil_subject_sats_score.sql)
+  ⎿  Couldn't write file
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/t
+       ests/assert_sats_score_covers_every_pupil_subject.sql)
+  ⎿  Wrote 87 lines to
+     ~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score
+     /tests/assert_sats_score_covers_every_pupil_subject.sql
+       1 -- The brief: a SATs score for every pupil, in every subject. Ch
+         ecks that the score mart has
+       2 -- exactly one row per non-deleted pupil × scoreable subject × w
+         indow, and the app table
+       3 -- exactly one row per non-deleted pupil × scoreable subject: no
+         thing missing, nothing extra.
+       4 -- Aggregate-only: returns at most one row of counts, never pupi
+         l rows.
+       5 
+       6 {%- set n_windows = var('sats_score_windows') | length %}
+     … +81 lines (ctrl+o to expand)
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-every-pupil-score/m
+       odels/app/app_pupil_subject_sats_score.sql)
+  ⎿  Added 18 lines, removed 22 lines
+       1  {#-
+       2 -    Latest projected KS2 SATs scaled score per pupil and subjec
+         -t, for the web app.                                            
+       2 +    Current projected KS2 SATs scaled score for every pupil, in
+         + every scoreable subject, for                                  
+       3 +    the web app.                                               
+       4 
+       4 -    Grain: pupil × subject. The headline window only (is_defaul
+         -t_window, past_year), as of                                    
+       5 -    the latest score_date the pupil has in that subject. A narr
+         -ow, flat copy of                                               
+       6 -    fct_pupil_subject_sats_score_daily for the production (Post
+         -gres) database: the method                                     
+       7 -    columns stay in the fact. Rebuilt in full each run from the
+         - fact's default-window rows.                                   
+       5 +    Grain: pupil × scoreable subject, always one row each. The 
+         +headline window only                                           
+       6 +    (is_default_window, past_year) from fct_pupil_subject_sats_
+         +score, as of its as_of_date.                                   
+       7 +    A pupil-subject with no eligible answers in the window has 
+         +a row with has_evidence = false                                
+       8 +    and a null score ("no score yet"). A narrow, flat copy for 
+         +the production (Postgres)                                      
+       9 +    database: the method columns stay in the fact. Rebuilt in f
+         +ull each run.                                                  
+      10  -#}
+      11 
+      12  with
+     ...
+      17          pupil_id,
+      18          subject_id,
+      19          subject_name,
+      18 -        score_date,                                            
+      20 +        as_of_date,                                            
+      21 +        has_evidence,                                          
+      22          scaled_score,
+      23 +        last_evidence_date,                                    
+      24          is_below_test_standard,
+      25          is_low_evidence,
+      26          is_proxy_paper
+      23 -    from {{ ref('fct_pupil_subject_sats_score_daily') }}       
+      27 +    from {{ ref('fct_pupil_subject_sats_score') }}             
+      28      where is_default_window
+      29 
+      30  ),
+      31 
+      28 --- (pupil_id, subject_id, score_date) is unique within one wind
+         -ow, so no tie-breaker is needed.                               
+      29 -latest_scores as (                                             
+      30 -                                                               
+      31 -    select *                                                   
+      32 -    from sats_scores                                           
+      33 -    qualify row_number() over (                                
+      34 -        partition by pupil_id, subject_id                      
+      35 -        order by score_date desc                               
+      36 -    ) = 1                                                      
+      37 -                                                               
+      38 -),                                                             
+      39 -                                                               
+      32  final as (
+      33 
+      34      select
+     ...
+      36          pupil_id,
+      37          subject_id,
+      38          subject_name,
+      39 +        as_of_date,                                            
+      40 +        has_evidence,                                          
+      41          scaled_score,
+      48 -        score_date,                                            
+      42 +        last_evidence_date,                                    
+      43          is_below_test_standard,
+      44          is_low_evidence,
+      45          is_proxy_paper
+      52 -    from latest_scores                                         
+      46 +    from sats_scores                                           
+      47 
+      48  )
+      49 
+     ...
+      52      pupil_id,
+      53      subject_id,
+      54      subject_name,
+      55 +    as_of_date,                                                
+      56 +    has_evidence,                                              
+      57      scaled_score,
+      62 -    score_date,                                                
+      58 +    last_evidence_date,                                        
+      59      is_below_test_standard,
+      60      is_low_evidence,
+      61      is_proxy_paper
+
+⏺ Now the YAML: intermediate model docs plus the moved eligibility unit test.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the marts YAML: update the daily fact, add the new mart, and repoint unit
+  tests.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Now the app YAML.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Build passes with 205 tests green and only the 3 known DQ warnings. I'm fully
+  rebuilding the daily fact next to check its row count against the 3,927
+  baseline. · summary
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The daily fact still has 3,927 rows, so the refactor didn't change its output.
+  The mart has 3,630 rows (242 × 5 × 3) and the app table 1,210 (242 × 5).
+  Next: lint and the point-in-time run.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The default-as-of unit test picked up the CLI var. I'll pin sats_as_of_date: 
+  null in that test so it's self-contained, and fix the lint issue.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both builds pass: as of 2026-03-31 and the default. Next is an aggregate-only
+  check of how many app rows have evidence. It returns 4 counts and no pupil
+  rows, so per CLAUDE.md it needs your approval:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All 1,210 pupil-subject rows are covered, with 317 scored, matching DQ #14,
+  and the 78 unscored pupils match DQ #12. I'm committing the code in steps
+  next. · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Next, the docs. I'll read the relevant sections of docs/01 and docs/02.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Now I'll apply the doc edits.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+❯ We don't need the old fact table. Keep this tightly scoped to just the 'every 
+  pupil, every subject' brief. Once you prune the models to just what we need   
+  to address those, umake sure to update hte docs                               
+
+⏺ I'm dropping the old pupil-subject fact table and folding its eligibility view
+  and macro into the new mart, so I'm first finding everything that still
+  references it. · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I'll rewrite the mart so it contains everything it needs: eligibility, window
+  sums, the spine and the conversion.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the YAMLs.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I'll update the dbt_project.yml var comment that mentions the old fact, then
+  rebuild.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Build passes: 162 passed, plus the same 3 known warnings. I'll re-run the
+  aggregate-only coverage check (counts only, no pupil rows), plus the
+  point-in-time build:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Results are unchanged after pruning. Now the docs, which still describe the
+  daily fact. I'll find every mention:
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ No stale references left. Here's the net change against main:
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Pushing and opening the PR:
+
+  Created PR #14 (ctrl+o to expand)
+
+⏺ The brief's "every pupil, in every subject" requirement is now met, and a test
+  enforces it. The app table has exactly one row per pupil × scoreable subject:
+  1,210 rows (242 pupils × 5 subjects). The full dbt build passes; the only
+  warnings are the 3 existing data-quality ones. PR:
+  https://github.com/henryn218/atom-senior-de/pull/14 (not merged).
+
+  Models after pruning:
+  - New fct_pupil_subject_sats_score: one row per pupil × subject × window. It
+    starts from every non-deleted pupil × every scoreable subject, then attaches
+    any eligible answers, so no pair can be missing.
+  - Removed: fct_pupil_subject_sats_score_daily, as you asked. Its eligibility
+    rules and score conversion now live in the new mart. The intermediate model
+    and macro I'd briefly added are gone too.
+  - app_pupil_subject_sats_score: now built from the mart's past-year window.
+    Its columns changed:
+    - score_date is replaced by as_of_date and last_evidence_date.
+    - It gains has_evidence.
+    - scaled_score can now be null.
+  - New test assert_sats_score_covers_every_pupil_subject: fails the build if
+    any pupil × subject is missing or duplicated in the mart or the app table.
+    It only reports counts, never pupil rows.
+
+  Decisions, as you chose:
+  - A pupil-subject with no eligible answers gets a row with a null score and
+    has_evidence = false. Nothing is imputed.
+  - "Every subject" means the 5 scoreable subjects. Wellbeing and Screeners are
+    left out, and the README explains why.
+
+  Two behaviour changes to be aware of:
+  - Old scores are no longer carried forward. A score whose answers are all more
+    than a year old now shows as "no score yet". In today's data this affects
+    no one.
+  - Point-in-time is now a rebuild, not stored history. With the daily fact
+    gone, you see a past date by rebuilding with --vars '{sats_as_of_date: 
+    "YYYY-MM-DD"}'. I tested this with 2026-03-31 and it builds. Without the
+    var, the date is the latest answer date in the data, never today's date, so
+    reruns give the same rows. Storing score history is listed under "What I'd
+    do next".
+
+  Checks:
+  - The counts line up with the README: 317 pupil-subjects have a score,
+    matching DQ #14. The 78 pupils with no score match DQ #12 (61 with no
+    activity, plus 17 with sittings but no responses).
+  - Lint is clean on the changed SQL.
+  - README, docs/01 and docs/02 are updated, with no references to the removed
+    models left.
+
+  The old fct_pupil_subject_sats_score_daily table is still in your BigQuery
+  dataset, because dbt doesn't drop tables for removed models. I've left it;
+  drop it by hand if you want it gone.
+
+✻ Cooked for 17m 5s · done 9:25
+
+※ recap: Goal: give every pupil a SATs score row in every subject, as the brief asks. That's built and tested, the old daily fact table is removed, and the docs are updated in PR #14. Next: review and merge the PR, and decide whether to drop the leftover old table in BigQuery. (turn off recaps in /config)
