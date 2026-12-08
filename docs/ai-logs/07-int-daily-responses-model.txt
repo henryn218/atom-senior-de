@@ -1,0 +1,270 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ build up a new intermediate model from the int_responses_enriched model.      
+  int_pupil_subject_daily: one row per pupil, subject and day, with attempted   
+  and correct counts. It should use only the latest, believed versions of each  
+  record from the intermediate responses model. i.e. only those that are not    
+  superseded or soft-deleted. pull main before planning to get the latest       
+  version.                                                                      
+
+  Read 1 file, ran 3 shell commands, searched memories (ctrl+o to expand)
+
+⏺ I pulled origin/main to 1aaac4f (including PR #6) and read the files there
+  without touching your checkout, since plan mode blocks changes to it. I need a
+  few decisions from you before I write the plan. · summary
+
+⏺ Answered Claude's questions:
+  ⎿  · In int_responses_enriched there are three soft-delete flags: 
+     is_superseded (the version flag), is_sitting_deleted and is_pupil_deleted. 
+     Which ones should int_pupil_subject_daily exclude? (Profiling found 
+     is_deleted false everywhere today, so this is about future behaviour.) → 
+     All three (Recommended)
+     · How should 'attempted' treat is_no_attempt rows? The README's scoring 
+     method counts no-attempts as answered and incorrect. → Output both counts 
+     (Recommended)
+     · The scoring method needs eligibility filters (known sitting, 
+     session_type, year group 1–6) and a dedupe of repeat answers to one per 
+     (session_id, question_id). Should these happen in int_pupil_subject_daily? 
+     → Neither: counts only (Recommended)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/build-up-a-new-tingly-pascal.md · /plan to 
+     edit
+     Plan: int_pupil_subject_daily
+
+     Context
+
+     The scoring method in the README (step 7) needs daily counts per pupil and 
+     subject, so that any as_of date and any trailing window is just a sum over
+     days. int_responses_enriched (PR #6, now on origin/main at 1aaac4f) keeps
+     every version of every response. This new model collapses it to daily
+     counts and keeps only the records the warehouse currently believes.
+
+     Decisions confirmed with you:
+     - Believed rows only: not is_superseded and not 
+       coalesce(is_sitting_deleted, false) and not coalesce(is_pupil_deleted, 
+       false). The sitting flag is null for responses with no sitting
+       (has_sitting = false), so coalesce keeps those rows.
+     - Counts: n_answered (every response, which is the scoring denominator),
+       n_attempted (excludes is_no_attempt) and n_correct.
+     - No eligibility filters and no dedupe here. The model stays generic. The
+       columns the mart needs for its eligibility rules are added to the grain:
+       has_sitting, session_type, sitting_style, year_group_at_sitting. Deduping
+       repeat answers per (session, question) needs a lookback of 47+ days (DQ
+       #9), so it belongs in a later model.
+
+     Workflow
+
+     1. git worktree add ../atom-senior-de-feat-int-pupil-subject-daily -b 
+        feat/int-pupil-subject-daily origin/main. This branches from the freshly
+        fetched main. Your local main checkout is not touched, but I can
+        fast-forward it with git pull if you'd like.
+     2. In the worktree: uv sync, uv run dbt deps, and copy .env from the main
+        checkout.
+
+     Model: models/intermediate/int_pupil_subject_daily.sql
+
+     Grain: one row per pupil_id × subject_id × answered_date × sitting context
+     (has_sitting, session_type, sitting_style, year_group_at_sitting). In
+     practice there is almost always one context per pupil-subject-day. To get
+     strictly one row per pupil × subject × day, sum over the context columns.
+
+     Columns: pupil_subject_daily_id (PK, dbt_utils.generate_surrogate_key over
+     the 7 grain columns, which treats nulls safely), pupil_id, subject_id,
+     subject_name, answered_date, has_sitting, session_type, sitting_style,
+     year_group_at_sitting, n_answered (count(*)), n_attempted (countif(not 
+     is_no_attempt)), n_correct (countif(is_correct)).
+
+     Config: follows the pattern in int_responses_enriched.sql:
+     - materialized='incremental', incremental_strategy='insert_overwrite',
+       partition_by on answered_date (date, day), cluster_by=['pupil_id', 
+       'subject_id'], on_schema_change='fail'.
+     - Full refresh is allowed: the model holds no history of its own, so a
+       rebuild from upstream gives the same rows.
+
+     Window (reuse macros/get_backfill_window.sql and the var
+     responses_lookback_days):
+     - Backfill: answered_at >= timestamp(start) and answered_at < 
+       timestamp(end_exclusive). The same vars as upstream, so dbt build -s 
+       int_responses_enriched+ --vars … backfills both models consistently.
+     - Normal run: answered_at >= timestamp_sub(timestamp(max(answered_date) 
+       from {{ this }}), interval N day). This is anchored to the table's own
+       data, not the wall clock. Upstream rewrites only the same lookback
+       window, so every day it can change is recomputed here.
+     - The filter is on answered_at, so BigQuery prunes the upstream partitions.
+       Whole days are recomputed and their partitions overwritten, so reruns
+       are idempotent.
+
+     CTEs: responses (import with an explicit column list, believed filter and
+     window filter), then daily (group by the grain), then final (adds the
+     surrogate key, with an explicit column list).
+
+     YAML: models/intermediate/_intermediate__models.yml
+
+     - Model description: grain, the believed-rows filter, why there are no
+       eligibility filters or dedupe, and the incremental/backfill behaviour.
+     - PK unique + not_null. not_null on pupil_id, subject_id, answered_date,
+       has_sitting and the three counts.
+     - relationships from pupil_id to stg_de_raw__pupils.
+     - dbt_utils.expression_is_true: n_correct <= n_attempted and n_attempted <=
+       n_answered and n_answered > 0.
+     - Unit test (synthetic rows, is_incremental false). Input: one current
+       correct row, one superseded row, one row in a deleted sitting, one row
+       for a deleted pupil, one no-attempt row and one orphan row (has_sitting =
+       false, null sitting flags). Expected: only the believed rows are
+       counted, with the right n_answered, n_attempted and n_correct, and the
+       orphan in its own row.
+
+     Singular test: tests/assert_int_pupil_subject_daily_reconciles.sql
+
+     Returns one aggregate row only if sum(n_answered) ≠ the count of believed
+     rows in int_responses_enriched. Aggregate-only, so it can't print pupil
+     rows.
+
+     Docs
+
+     - README "Models" table: add a row for int_pupil_subject_daily.
+     - Note in step 7 that the daily counts now live in this intermediate model,
+       with sitting context in the grain, and that dedupe and eligibility rules
+       follow in the mart.
+
+     Verification
+
+     - uv run sqlfluff lint models/intermediate/ tests/
+     - uv run dbt build -s int_pupil_subject_daily: builds the model and runs
+       the unit, generic and reconciliation tests.
+     - Rerun the same command, then compare bq show row counts before and after
+       (metadata only) to confirm the rerun is idempotent.
+     - A backfill run with --vars '{backfill_start_date: …, backfill_end_date: 
+       …}', and the row count is unchanged.
+     - Commit in small steps (model + YAML, then tests, then README). Push, then
+       gh pr create --base main with the what, why, decisions, verification and
+       follow-ups (dedupe and eligibility mart, scoring mart). Do not merge.
+
+⏺ Bash(git pull --ff-only && git worktree add
+      ../atom-senior-de-feat-int-pupil-subject-daily -b
+      feat/int-pupil-subject-daily origin/main && cp .env ../atom-senior-de-f…)
+  ⎿  Updating 8a32ec3..1aaac4f
+     Fast-forward
+      README.md                                      |  70 +++++-
+     … +40 lines (ctrl+o to expand)
+  ⎿  Deleted models/intermediate/.gitkeep
+  ⎿  Updated README.md +68 -2
+  ⎿  Created macros/get_backfill_window.sql +45
+  ⎿  Created models/intermediate/_intermediate__models.yml +230
+  ⎿  Created models/intermediate/int_responses_enriched.sql +309
+  ⎿  (a git step in this command can move the working tree, so these may be
+     its changes, not edits) (ctrl+o to expand)
+
+  Listed 1 directory, ran 1 shell command (ctrl+o to expand)
+
+⏺ Worktree is ready. One note: the main checkout has no .env, so I copied it
+  from the sibling feat-int-responses-enriched worktree. Next I'm writing the
+  model.
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-pupil-subject-d
+       aily/models/intermediate/int_pupil_subject_daily.sql)
+  ⎿  Wrote 145 lines to
+     ~/workspace/github.com/henryn218/atom-senior-de-feat-int-pupil-subject
+     -daily/models/intermediate/int_pupil_subject_daily.sql
+       1 {#-
+       2     Daily answer counts per pupil and subject, from the believed
+          responses only.
+       3 
+       4     Believed: the current version of each response (`not is_supe
+         rseded`) whose sitting and pupil
+       5     are not soft-deleted. Responses with no sitting (`has_sittin
+         g = false`) have null sitting
+       6     flags and are kept.
+       7 
+     … +138 lines (ctrl+o to expand)
+
+⏺ Swapping any_value for a deterministic group by:
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The earlier dbt deps didn't take in the worktree. Re-running it, then lint and
+  build:
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I'll restructure this the way upstream does it: a window_filter set block
+  instead of nested whitespace-trimmed ifs.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Lint is clean. Building the model with its tests (the first run is a full
+  build):
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All 14 pass. Next, idempotency: an incremental rerun and a full-range
+  backfill, comparing row counts from bq show (metadata only).
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both runs left the table at 1,596 rows and the reconciliation test passed each
+  time. The incremental run processed only 9.8 KiB, so partition pruning works.
+  Now the README:
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Committing in three steps, then pushing and opening the PR:
+
+  Created PR #8, ran 1 shell command (ctrl+o to expand)
+
+⏺ I've built int_pupil_subject_daily and opened PR #8 for your review:
+  https://github.com/henryn218/atom-senior-de/pull/8. It builds in BigQuery and
+  all 14 tests pass.
+
+  I pulled main first, which brought in the merged int_responses_enriched (PR
+  #6). The work is on branch feat/int-pupil-subject-daily in the worktree
+  ../atom-senior-de-feat-int-pupil-subject-daily.
+
+  Which rows count: only the latest version of each response (not 
+  is_superseded), and only where the sitting and the pupil aren't soft-deleted.
+  Responses with no matching sitting are still counted.
+
+  What it outputs: three daily counts:
+  - n_answered: every response, including no-attempts (the denominator for
+    scoring);
+  - n_attempted: excludes no-attempts;
+  - n_correct.
+
+  One row per pupil, subject and day, plus sitting details: as we agreed,
+  has_sitting, session_type, sitting_style and year_group_at_sitting are part of
+  the grain, so the scoring mart can still apply its eligibility rules. Adding
+  up across those columns gives one row per pupil, subject and day. Repeat
+  answers aren't deduplicated here; that's left to the scoring mart.
+
+  Incremental loads: each run rebuilds whole days, using the same 3-day lookback
+  and the same backfill settings as int_responses_enriched. So dbt build -s 
+  int_responses_enriched+ keeps the two in step. A full refresh is safe here
+  because this model keeps no history of its own.
+
+  Checks:
+  - Tests: the unit test covers superseded rows, deleted sittings, deleted
+    pupils, no-attempts and responses with no sitting. A totals check confirms
+    the daily counts add up to the latest non-deleted responses.
+  - Reruns: a second run and a backfill over the full date range both left the
+    table at 1,596 rows. The second run read only 9.8 KiB, so it scans just the
+    recent days.
+
+  Known gap: if every response on a given day were later superseded or deleted,
+  that day would keep its old counts. This is unlikely across all pupils, and I
+  didn't fix it here. I've noted it in the README with the fix (listing the
+  window's days explicitly so emptied days get cleared) and put it under "What
+  I'd do next".
+
+  There was no .env in the main checkout, so I copied it from the
+  feat-int-responses-enriched worktree.
+
+✻ Baked for 5m 13s · done 23:26
+
+※ recap: You asked for `int_pupil_subject_daily`, which gives daily attempted and correct counts from the latest, non-deleted responses. It's built, all tests pass, and it's open as PR #8. Next, you review and merge it. (turn off recaps in /config)

@@ -1,0 +1,227 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ write up in the read me the step 3 section on what we would need to predict   
+  gcse results. Cover the following: use a simple linear mapping of sats scores 
+  to gcse as a baseline; consider data protection issues on key data points     
+  that could be useful (state ethnicity, gender, location / address, school     
+  type like comprehensive, grammar, independent; sibling results) and state     
+  that we would need to consult a governance specialist to understand what we   
+  can and can't use; outline how we would need historical data of pupils actual 
+  sats and gcse results as a training set for a model; explain that i would     
+  consult a data science or ml specialist on which models to try out, but       
+  regression, boosted trees and random forests tend to work well on this kind   
+  of data so suggest those; consider using exsiting work on this published by   
+  government bodies if their predictions are in fact accurate enough            
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-docs-gcse-writeup/READM
+        E.md)
+  ⎿  File must be read first
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-docs-gcse-writeup/READM
+        E.md)
+  ⎿  Added 44 lines, removed 1 line
+      298 
+      299  ## Step 3: Predicting GCSE results
+      300 
+      301 -_TODO_                                                        
+      301 +GCSEs come five years after KS2, so any prediction from primar
+          +y-school work is a long-range one. The plan is to start with s
+          +omething simple that can be explained and checked, then add co
+          +mplexity only where the data shows it makes predictions more a
+          +ccurate.                                                      
+      302 
+      303 +### Baseline: a linear mapping from SATs score to GCSE grade  
+      304 +                                                              
+      305 +The SATs scores built in this project are the natural starting
+          + point. KS2 attainment is the strongest single predictor of GC
+          +SE attainment, and it is what the DfE itself uses as the prior
+          +-attainment baseline for Progress 8. The baseline is a straigh
+          +t-line mapping per subject pair, `predicted_grade = a + b × sc
+          +aled_score` (for example KS2 maths → GCSE maths, KS2 reading →
+          + GCSE English Language), rounded and capped to the 9–1 range. 
+          +Before Atom has outcome data, `a` and `b` can be set from publ
+          +ished national figures that link KS2 scores to GCSE grades. On
+          +ce outcome data exists, they are fitted from it.              
+      306 +                                                              
+      307 +The baseline matters even if it is later replaced: every more 
+          +complex model has to beat it, by a margin worth the extra comp
+          +lexity, to justify its place. It also inherits the uncertainty
+          + of Step 1. A Year 3 pupil's SATs score is itself a projection
+          +, so a GCSE prediction made from it is a projection of a proje
+          +ction, and should be shown with a wide range, not a single gra
+          +de.                                                           
+      308 +                                                              
+      309 +### Training data: historical SATs and GCSE results           
+      310 +                                                              
+      311 +A better model needs pupils whose outcomes we already know: th
+          +eir **actual KS2 results**, their **actual GCSE results** five
+          + years later, and the Atom activity that came before. Without 
+          +that, there is nothing to fit a model to or to measure its acc
+          +uracy against. Points to note:                                
+      312 +                                                              
+      313 +- **Where it comes from.** Atom doesn't hold GCSE results, and
+          + most pupils leave Atom long before Year 11. Options are colle
+          +cting results from parents or schools with consent, a data-sha
+          +ring agreement with partner schools, or an application to the 
+          +DfE's National Pupil Database (which has its own approval proc
+          +ess and restrictions).                                        
+      314 +- **Time lag.** A pupil in Year 6 today sits GCSEs in five yea
+          +rs, so the training set is always built from older cohorts. Ch
+          +anges to the KS2 tests, to GCSE grading (such as the move from
+          + A*–G to 9–1) and to grade distributions (2020–21 teacher-asse
+          +ssed grades) must be handled, or those cohorts left out.      
+      315 +- **Selection bias.** Atom families are not a random sample of
+          + pupils (many are preparing for selective-school entrance), an
+          +d those who report GCSE results may differ again from those wh
+          +o don't. The model needs checking for how well it holds up on 
+          +pupils unlike the training set.                               
+      316 +- **Point-in-time features.** The point-in-time design in this
+          + project means training features can be rebuilt as they stood 
+          +on a given date (for example, the end of Year 6), so the model
+          + is not trained on information it wouldn't have had when the p
+          +rediction was made.                                           
+      317 +                                                              
+      318 +### Further features, and the data protection questions they r
+          +aise                                                          
+      319 +                                                              
+      320 +Several data points would probably make predictions more accur
+          +ate, but each raises data protection questions, and some are s
+          +pecial category data under UK GDPR:                           
+      321 +                                                              
+      322 +| Data point | Why it might help | Data protection concern |  
+      323 +|---|---|---|                                                 
+      324 +| Ethnicity | Attainment gaps between groups are well document
+          +ed | Special category data under UK GDPR: needs an Article 9 c
+          +ondition, and risks a model that bakes in and repeats existing
+          + gaps |                                                       
+      325 +| Gender | Known differences by subject (e.g. English) | Perso
+          +nal data; risk of reinforcing stereotypes in what a pupil is t
+          +old they can achieve |                                        
+      326 +| Location / address | A proxy for deprivation (e.g. IMD, IDAC
+          +I) and local school quality | Identifying, especially combined
+          + with other fields; postcode is a proxy for ethnicity and inco
+          +me |                                                          
+      327 +| School type (comprehensive, grammar, independent) | Secondar
+          +y school strongly shapes GCSE outcomes | Lower risk on its own
+          +, but a pupil's grammar or independent school place is itself 
+          +an outcome partly driven by family wealth |                   
+      328 +| Sibling results | Shared home environment | Data about a dif
+          +ferent person, who has not consented and may not be an Atom us
+          +er |                                                          
+      329 +                                                              
+      330 +Whether Atom can use any of these depends on the lawful basis,
+          + the consent families gave, the purpose they were told about, 
+          +the fact that the data subjects are children (the ICO Children
+          +'s Code applies), and whether the result is fair to every grou
+          +p. These are not decisions an engineer should make alone. **I 
+          +would consult a data governance or data protection specialist*
+          +* (likely leading to a DPIA) before collecting or using any of
+          + them, and agree in writing which fields are in scope. A model
+          + built only from attainment data (Atom work and SATs) is a rea
+          +sonable first version while that is worked out.               
+      331 +                                                              
+      332 +### Choice of model                                           
+      333 +                                                              
+      334 +I would consult a data science or ML specialist on which model
+          +s to try and how to evaluate them. For tabular data like this,
+          + these tend to work well and are good candidates:             
+      335 +                                                              
+      336 +- **Linear and ordinal regression.** An extension of the basel
+          +ine with more features. Easy to explain to schools and parents
+          +, and a strong benchmark.                                     
+      337 +- **Random forests.** Pick up interactions and non-linear effe
+          +cts (for example, a high maths score mattering more for some s
+          +ubjects than others) with little tuning.                      
+      338 +- **Gradient-boosted trees** (e.g. XGBoost, LightGBM). Usually
+          + the most accurate on tabular data, at the cost of being harde
+          +r to explain.                                                 
+      339 +                                                              
+      340 +Whatever the model, it should be judged on held-out cohorts (t
+          +rain on older years, test on the most recent), report a range 
+          +or probability per grade rather than a single grade, and be ch
+          +ecked for accuracy separately across groups of pupils, not jus
+          +t overall.                                                    
+      341 +                                                              
+      342 +### Use existing published work where it is good enough       
+      343 +                                                              
+      344 +Government bodies already publish work linking KS2 to GCSE out
+          +comes: the DfE's Attainment 8 estimates by KS2 prior attainmen
+          +t (used for Progress 8) and KS2–KS4 transition matrices, built
+          + on the full national cohort rather than Atom's subset. Before
+          + building anything, it is worth checking whether these predict
+          +ions are accurate enough for Atom's purpose, by testing them a
+          +gainst whatever outcome data Atom can gather. If they are, usi
+          +ng them (with the source cited, like the KS2 conversion tables
+          + in `seeds/`) is cheaper, easier to defend, and avoids most of
+          + the data protection questions above. Atom's own model is only
+          + worth building if it is clearly more accurate, for example be
+          +cause Atom's year-on-year activity data tells us more than a s
+          +ingle KS2 score does.                                         
+      345 +                                                              
+      346  ## What I'd do next
+      347 
+      348  - **Guard the incremental window anchor.** Add a warn-level te
+           st that `answered_at` is not in the future (tests may use the
+           current time, business logic may not). Or cap the anchor at th
+           e latest plausible day, so one bad timestamp can't freeze the
+           window.
+
+  Created PR #9, ran 1 shell command (ctrl+o to expand)
+
+⏺ I've written the README's Step 3: Predicting GCSE results section (it was
+  _TODO_). It's committed on a new branch and open as PR #9 for you to review:
+  https://github.com/henryn218/atom-senior-de/pull/9. I haven't merged it.
+
+  The section has five parts, one for each point you asked for:
+
+  1. Baseline: a straight-line mapping for each subject pair, predicted_grade = 
+     a + b × scaled_score (for example KS2 maths → GCSE maths), capped to grades
+     9–1. a and b start from published national figures, then get fitted on
+     Atom data once there is some. Every more complex model has to beat it. It
+     also says that a younger pupil's prediction is "a projection of a
+     projection", so it should be shown as a range.
+  2. Training data: pupils' actual SATs and GCSE results plus their earlier Atom
+     activity. It covers where that data could come from (parents or schools
+     with consent, partner schools, the National Pupil Database), the five-year
+     gap, changes to grading, and selection bias. It also notes that the
+     project's point-in-time design means features can be rebuilt as they stood
+     on a past date.
+  3. Data protection: a table of the five data points you listed (ethnicity,
+     gender, location/address, school type, sibling results), with why each
+     might help and the concern each raises. It says a governance or data
+     protection specialist would need to decide what can be used, and that a
+     model built only on Atom work and SATs is a sensible first version
+     meanwhile.
+  4. Models: to be agreed with a data science or ML specialist, with
+     linear/ordinal regression, random forests and gradient-boosted trees
+     suggested. Models would be tested on later year groups held back from
+     training and checked for accuracy across different groups of pupils.
+  5. Existing published work: check whether the government's own figures linking
+     SATs to GCSE results (the Progress 8 estimates and the KS2-to-GCSE tables)
+     are accurate enough before building anything. If they are, using them is
+     cheaper and avoids most of the data protection questions.
+
+  A few things I added beyond your list, so cut them if you'd rather not have
+  them:
+  - Named rules: UK GDPR special category data, the ICO Children's Code, and a
+    data protection impact assessment (DPIA).
+  - Changes to grading: the move to 9–1 grades and the 2020–21 teacher-assessed
+    grades.
+  - Selection bias: the note that many Atom families are preparing for
+    selective-school entrance.
+
+  I described the government publications from memory and didn't check them, so
+  confirm they're named correctly before you submit.
+
+  The work is in its own worktree at ../atom-senior-de-docs-gcse-writeup.
+
+✻ Brewed for 1m 23s · done 23:39
+
+※ recap: I wrote the README's Step 3 section on predicting GCSE results from SATs scores and opened it as PR #9. Next, check the government publications I named from memory, then review and merge the PR. (turn off recaps in /config)

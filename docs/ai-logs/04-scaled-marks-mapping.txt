@@ -1,0 +1,284 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ Devise a plan on how to map raw marks to the scaled values in the seeds       
+  created in a previous pr. The raw tables contain individual response values   
+  by pupil and subject. Focus ony on the methodology. Read the readme first -   
+  there is some background on subjects and assumptions you should use as you    
+  devise the methodology. Fill in a section for Step 1 of the task with just a  
+  suggested methodology - a subsequent sessionw will build the models.          
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Local main is behind; I'll create the worktree from origin/main.
+
+  Ran 5 shell commands · 3 failed (ctrl+o to expand)
+
+⏺ Now I'll write the methodology into the README's "SATs scaling method"
+  section.
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-docs-scaling-methodolog
+        y/README.md)
+  ⎿  File must be read first
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+⏺ Let me check the worked example. I looked up maths mark 80 earlier, not 88.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Following the repo workflow, I'll push the branch and open a PR. I won't merge
+  it.
+
+  Created PR #5 (ctrl+o to expand)
+
+⏺ I've written the Step 1 methodology into the README under "SATs scaling
+  method", as a new Step 1: methodology (proposed) subsection. It's in PR #5
+  (https://github.com/henryn218/atom-senior-de/pull/5), on branch
+  docs/scaling-methodology in a separate worktree. I haven't merged it, and I
+  ran no data queries; it's docs only.
+
+  The method:
+  1. Which responses count:
+     - Each question counts once per sitting, using the latest answer.
+     - Only responses from a known sitting count.
+     - Only summative (excluding surveys) and mock sittings count; entrance
+       exams are excluded.
+     - Only year groups 1–6 count.
+     - Wellbeing and Screeners are excluded.
+     - A no-attempt counts as wrong.
+  2. Subject to KS2 paper: this uses the proxy mapping already in the README,
+     kept in a seed. For Non-Verbal Reasoning I've suggested maths, but it's
+     marked as open.
+  3. % correct: one % across all eligible questions in the 365 days up to the
+     as_of date, rather than an average per sitting. Averaging would be wrong
+     because the conversion tables aren't linear.
+  4. Scaled score: the % becomes a raw mark on the KS2 paper (round(% × 
+     max_raw_score)). That mark is looked up in one fixed year's GOV.UK table:
+     2026, set in a dbt variable. Fixing the year means re-running gives the
+     same result, and adding a 2027 table changes nothing until the variable is
+     changed.
+  5. Edge cases:
+     - Raw marks of 0–2 have no scaled score in the GOV.UK table, so they show
+       as 80 with an is_below_test_standard flag.
+     - Fewer than 20 eligible questions sets is_low_evidence.
+     - With no eligible questions, the score is null rather than invented.
+     - Every pupil gets a row for every subject.
+  6. Main assumption: Atom assessments are pitched at the pupil's year group, so
+     a Year 4 score means "on track for X". If that isn't true, scores for
+     younger pupils will be too high.
+
+  I checked the worked examples against the 2026 seed.
+
+  For you to decide:
+  - Non-Verbal Reasoning: maths, as suggested, or another paper.
+  - Window length: whether 365 days suits how often pupils sit assessments. One
+    aggregate query on sittings per pupil would settle it.
+  - Entrance exams: whether they should count.
+  - Unanswered questions: I changed the earlier data-quality proposal (item 11).
+    Questions a pupil never answered can't be tied to a subject, so they don't
+    count as wrong.
+
+  Setup:
+  - There's no .env in the main checkout, so I couldn't copy one into the
+    worktree. The next session will need one before it runs dbt build.
+  - At session start, the Data Agent Kit plugin reported it isn't set up; it
+    wasn't needed for this. The dak-setup skill configures it.
+
+✻ Churned for 2m 31s · done 21:53
+
+❯ For non-verbal reasoning - map to maths and document. Can you explain 6. main 
+  assumption? I don't understand what you mean.                                 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I'll make the NVR change, and rewrite assumption 1 in plainer words, since the
+  README wording was what confused you.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Non-Verbal Reasoning now maps to the KS2 maths paper. That's pushed to PR #5,
+  and I updated the PR description to say it's decided.
+
+  What changed in the README:
+  - Subject mapping table (under Assumptions): NVR → Mathematics. The reason
+    given is that pattern, sequence and spatial reasoning are closest to the
+    problem-solving and geometry in the maths paper. Nothing in NVR is
+    language-based, so neither English paper fits.
+  - Methodology step 2: no longer lists NVR as open.
+  - Assumption 1: rewritten in plainer words, since the first version was hard
+    to follow.
+  - "What I'd do next": a new item on how to test that assumption.
+
+  The main assumption, explained
+
+  The GOV.UK tables are built for one situation: a Year 6 pupil sitting the Year
+  6 SATs paper in May. Getting 50% of the maths paper gives about 99 in that
+  setting.
+
+  Many of our pupils are younger, and Atom gives them questions for their own
+  year. A Year 4 pupil answers Year 4 maths, not the Year 6 paper. Their %
+  correct can only go into a Year 6 table if we make an assumption.
+
+  The assumption: doing well on work set for your year means you'll do about as
+  well on the Year 6 paper when you reach Year 6. So a Year 4 pupil who gets 80%
+  of Year 4 maths right gets the score a Year 6 pupil would get for 80% of the
+  KS2 paper (108).
+
+  What the score means: "on track for 108 at the end of Year 6". It doesn't mean
+  they'd score 108 if they sat the paper today. They'd score far lower, because
+  they haven't been taught most of it yet.
+
+  Why it's the biggest risk: it only holds if Atom's questions are about as hard
+  for each year group as the SATs paper is for Year 6. Suppose Year 4 questions
+  are easier for Year 4 pupils than the SATs paper is for Year 6 pupils. Then
+  younger pupils get higher % scores, and their projected SATs scores come out
+  too high.
+
+  How to check it later: compare the projected scores with real SATs results for
+  pupils who have since sat them, split by the year group the projection came
+  from. That's the new "What I'd do next" item. We can't check it with the data
+  we have now.
+
+✻ Cogitated for 38s · done 21:56
+
+❯ ok - on other questions. let's include entrance exams, but document. for      
+  window lengths - run an aggregate query to find out which is most suitable.   
+  if it is feasible, we could have multiple with a flag column e.g. past year,  
+  past half year, past 3 months, past month.                                    
+
+⏺ I'll write the profiling query as an analysis, following the existing
+  profile_0x convention. First let me check how the earlier analyses were
+  compiled.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-docs-scaling-methodology
+       /analyses/profile_08_score_window_coverage.sql)
+  ⎿  Wrote 167 lines to ~/workspace/github.com/henryn218/atom-senior-de-doc
+     s-scaling-methodology/analyses/profile_08_score_window_coverage.sql
+       1 -- Question: which trailing window(s) should the SATs score use 
+         (30 / 91 / 182 / 365 days)?
+       2 -- For each month-end as_of date and each window length, among p
+         upil-subjects active in
+       3 -- the previous 365 days, how many have any eligible evidence in
+          the window, how many
+       4 -- have >= 20 eligible questions, and the quartiles of eligible 
+         questions answered.
+       5 -- Also the overall date span, and how often a pupil-subject is 
+         assessed
+     … +162 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The query file analyses/profile_08_score_window_coverage.sql passes its dry
+  run at about 8.6 MB. Since project rules require your approval for each live
+  bq query, I'm asking for that before I run it; it returns only aggregate
+  counts, dates and quantiles, with no IDs or row-level values. · summary
+
+⏺ Answered Claude's questions:
+  ⎿  · Run the aggregate-only window-coverage query 
+     (analyses/profile_08_score_window_coverage.sql, ~8.6 MB scan, returns only 
+     counts/quantiles per month-end × window, no IDs) against de_raw? → Run it
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The query finished; I'm adding a note about the month-end date drift in the
+  SQL, then updating the README. · summary
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ Lint is clean and the dry run still passes. Committing and updating the PR:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both changes are pushed to PR #5, and I updated the PR description. Running
+  separate scores for several windows works. One difference from what you asked:
+  I dropped the 30-day window, because the data shows it would be empty for
+  most pupils in most months.
+
+  Entrance exams: they now count towards scores. The README explains why they're
+  in: they're marked tests in the same subjects, and for some pupils they're
+  the only evidence in a subject. It also states the risk: 11+ papers are harder
+  than the KS2 paper, so they may pull scores down. The effect is small (26
+  entrance-exam sittings against 2,469 summative ones). I suggested the build PR
+  add an n_answered_entrance_exam column so you can see how much of a score
+  comes from them.
+
+  Window lengths: I ran the aggregate query you approved
+  (analyses/profile_08_score_window_coverage.sql). It returns only counts and
+  quantiles.
+  - Data span: about 10 months, from 10 Nov 2025 to 16 Sep 2026, so "past year"
+    is currently the same as all time.
+  - Assessments come in rounds each term. Half the gaps between a pupil's active
+    days in a subject are 1–2 days (one round spread over a few days). Most of
+    the rest are 80–96 days, which is the next term's round.
+
+  How many pupil-subjects each window can score, checked at each month-end:
+
+  ┌─────────┬─────────────────────────────────────────┬─────────────────────┐
+  │ Window  │       Pupil-subjects with a score       │       Verdict       │
+  ├─────────┼─────────────────────────────────────────┼─────────────────────┤
+  │ 30 days │ 0% in Dec, Apr and Aug; usually under   │ Dropped             │
+  │         │ 20%                                     │                     │
+  ├─────────┼─────────────────────────────────────────┼─────────────────────┤
+  │ 91 days │ 10–100%; drops to 10–16% over the       │ Kept                │
+  │         │ summer                                  │                     │
+  ├─────────┼─────────────────────────────────────────┼─────────────────────┤
+  │ 182     │ 79–100%                                 │ Kept                │
+  │ days    │                                         │                     │
+  ├─────────┼─────────────────────────────────────────┼─────────────────────┤
+  │ 365     │ 100% every month                        │ Kept, as the        │
+  │ days    │                                         │ default             │
+  └─────────┴─────────────────────────────────────────┴─────────────────────┘
+
+  When a window has any evidence, it almost always has 20 or more questions
+  (median about 55 per round per subject). So whether a window can be scored
+  depends on whether it contains a round at all.
+
+  Design: each pupil-subject gets one row per window, keyed by score_window
+  (past_year, past_6_months, past_3_months), with an is_default_window flag set
+  on past_year. All three windows are sums over the same daily counts, so each
+  extra window adds rows, not pipeline work. The window list is a dbt variable.
+
+  About 30 days: with assessments once a term, a 30-day score is mostly null,
+  and when it isn't, it's just the latest round. I added a "latest-round score"
+  to "What I'd do next" as a better way to get that recent view. If you'd still
+  like the 30-day window, adding it back is a one-value change to the variable.
+
+  The query's month-end dates drift slightly, to the 28th from February onwards.
+  That doesn't change the results, and I noted it in the SQL.
+
+✻ Baked for 2m 57s · done 22:02
+
+❯ push comments to the pr to document that you made these changes               
+
+  Commented on PR #5, ran 1 shell command (ctrl+o to expand)
+⏺ The comment has the wrong hash for the windows commit (3b8d8c2 instead of
+  15fc249), so I'll correct it.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I've posted a comment on PR #5 listing the changes since the original
+  proposal:
+  https://github.com/henryn218/atom-senior-de/pull/5#issuecomment-7497575632
+
+  It covers the two follow-up commits:
+  - 91dd461: Non-Verbal Reasoning now maps to the KS2 maths paper, with the
+    reason given. The main assumption about year groups is rewritten in plainer
+    words, and testing it is added to "What I'd do next".
+  - 15fc249:
+    - Entrance exams now count towards scores, with the trade-off documented.
+    - The windows are 3, 6 and 12 months, with 12 months as the default, chosen
+      from the coverage query (profile_08).
+    - The 30-day window was dropped, with the reason given.
+    - It also notes the small date drift in the query.
+
+  The first version of the comment had the wrong hash for the second commit.
+  I've corrected it and checked that both hashes now match the branch.
+
+  The PR is still open and not merged.
+
+✻ Churned for 25s · done 22:04

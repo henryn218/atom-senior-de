@@ -1,0 +1,1261 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.339
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ Create an intermediate model called int_responses_enriched that joins         
+  responses, sittings, hierarchy and pupils. Make its materialisation strategy  
+  incremental, and make it  partitioned on DATE(answered_at) and clustered on   
+  pupil_id, subject pairs. It should focus on enriching responses through joins 
+  with other tables, not on heavy business logic. Use refs to staging models,   
+  in the henry_naish data set.                                                  
+
+  Ran 1 shell command · 1 failed (ctrl+o to expand)
+
+⏺ Staging models live on the unmerged feat/staging-models branch. Let me look
+  there.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+  ⎿  Rejected Claude's plan:
+     ╭─────────────────────────────────────────────────────────────────────────╮
+     │ Plan: int_responses_enriched (incremental intermediate model)           │
+     │                                                                         │
+     │ Context                                                                 │
+     │                                                                         │
+     │ Staging views over de_raw are merged to origin/main (PR #4). The next   │
+     │ layer needs one reusable, response-grain table that puts subject,       │
+     │ sitting and pupil context on every answered question. Marts             │
+     │ (pupil-subject % correct, then SATs scaled scores) build on it.         │
+     │ responses will grow by more than 100m rows, so the model is             │
+     │ incremental, partitioned by answer date and clustered on pupil +        │
+     │ subject. Scope is enrichment only: no dedupe, no filters, no scoring    │
+     │ rules. Those decisions (README DQ #1–#3, soft deletes, which sittings   │
+     │ count) stay in marts.                                                   │
+     │                                                                         │
+     │ Note: local main is behind (0c22636). Branch from origin/main           │
+     │ (b234638), which has the staging models.                                │
+     │                                                                         │
+     │ Setup                                                                   │
+     │                                                                         │
+     │ - git fetch && git worktree add                                         │
+     │   ../atom-senior-de-feat-int-responses-enriched -b                      │
+     │   feat/int-responses-enriched origin/main                               │
+     │ - In the worktree: copy .env from the main checkout, run uv sync and uv │
+     │   run dbt deps.                                                         │
+     │                                                                         │
+     │ Files                                                                   │
+     │                                                                         │
+     │ 1. models/intermediate/int_responses_enriched.sql (new; remove          │
+     │    models/intermediate/.gitkeep)                                        │
+     │ 2. models/intermediate/_intermediate__models.yml (new)                  │
+     │ 3. README.md: a short entry under the model or design section, plus     │
+     │    incremental notes (see below)                                        │
+     │                                                                         │
+     │ Model design                                                            │
+     │                                                                         │
+     │ Grain: one row per response_id, so the row count equals                 │
+     │ stg_de_raw__responses.                                                  │
+     │                                                                         │
+     │ Config:                                                                 │
+     │ {{ config(                                                              │
+     │     materialized='incremental',                                         │
+     │     incremental_strategy='insert_overwrite',                            │
+     │     partition_by={'field': 'answered_at', 'data_type': 'timestamp',     │
+     │ 'granularity': 'day'},                                                  │
+     │     cluster_by=['pupil_id', 'subject_id'],                              │
+     │     on_schema_change='fail',                                            │
+     │ ) }}                                                                    │
+     │ - timestamp + day makes BigQuery partition by                           │
+     │   timestamp_trunc(answered_at, day), which is daily partitioning on     │
+     │   DATE(answered_at). A filter on answered_at then prunes partitions     │
+     │   without needing a derived column.                                     │
+     │ - Cluster on subject_id (a stable key, 1:1 with subject_name) rather    │
+     │   than the name.                                                        │
+     │                                                                         │
+     │ Incremental window (deterministic, no current_timestamp):               │
+     │ {% if is_incremental() %}                                               │
+     │ where answered_at >= (                                                  │
+     │     select timestamp_sub(timestamp_trunc(max(answered_at), day),        │
+     │ interval {{ var('responses_lookback_days', 3) }} day)                   │
+     │     from {{ this }}                                                     │
+     │ )                                                                       │
+     │ {% endif %}                                                             │
+     │ - The window is anchored to the table's own max(answered_at), not the   │
+     │   wall clock, so re-runs on the same data give the same result.         │
+     │ - The window is truncated to a day boundary because insert_overwrite    │
+     │   replaces whole partitions. A mid-day cutoff would drop the earlier    │
+     │   part of that day.                                                     │
+     │ - The filter goes in the responses import CTE, so only the response     │
+     │   side is windowed. The dimension tables are small and read in full.    │
+     │                                                                         │
+     │ CTEs (import → joined → final; explicit column lists):                  │
+     │ - responses ← ref('stg_de_raw__responses') (windowed)                   │
+     │ - sittings ← ref('stg_de_raw__assessment_sittings')                     │
+     │ - hierarchy ← ref('stg_de_raw__course_hierarchy')                       │
+     │ - pupils ← ref('stg_de_raw__pupils')                                    │
+     │ - final: responses left join to each of the others, so no response is   │
+     │   lost (1,433 responses have no sitting: DQ #3).                        │
+     │                                                                         │
+     │ Output columns:                                                         │
+     │                                                                         │
+     │ From: responses                                                         │
+     │ Columns: response_id, pupil_id, session_id, question_id,                │
+     │   question_number, is_correct, is_no_attempt, seconds_taken,            │
+     │   answered_at                                                           │
+     │ ────────────────────────────────────────                                │
+     │ From: hierarchy                                                         │
+     │ Columns: subject_id, subject_name, topic_id, subtopic_id, atom_id       │
+     │ ────────────────────────────────────────                                │
+     │ From: sittings                                                          │
+     │ Columns: assessment_id, session_type (from the sitting; the             │
+     │   responses' constant MOCK_TEST is dropped: DQ #1), style as            │
+     │   sitting_style, year_group_at_sitting, total_questions,                │
+     │   is_complete as is_sitting_complete, is_deleted as                     │
+     │   is_sitting_deleted, started_at as sitting_started_at, finished_at     │
+     │   as sitting_finished_at                                                │
+     │ ────────────────────────────────────────                                │
+     │ From: pupils                                                            │
+     │ Columns: is_deleted as is_pupil_deleted                                 │
+     │ ────────────────────────────────────────                                │
+     │ From: derived (light)                                                   │
+     │ Columns: has_sitting = sittings.session_id is not null                  │
+     │                                                                         │
+     │ No qualify or dedupe: repeat answers (DQ #1) are kept and resolved in   │
+     │ marts.                                                                  │
+     │                                                                         │
+     │ Tests and docs (_intermediate__models.yml)                              │
+     │                                                                         │
+     │ - Model description: grain, incremental strategy, lookback var, and     │
+     │   what is deliberately not done here.                                   │
+     │ - Every column documented.                                              │
+     │ - response_id: unique, not_null.                                        │
+     │ - pupil_id, session_id, question_id, answered_at: not_null.             │
+     │ - subject_id: not_null (every question is in the hierarchy, per         │
+     │   profiling).                                                           │
+     │ - has_sitting: not_null.                                                │
+     │ - Model level: dbt_utils.equal_rowcount against                         │
+     │   ref('stg_de_raw__responses'), which proves the joins neither fan out  │
+     │   nor drop rows.                                                        │
+     │                                                                         │
+     │ README notes                                                            │
+     │                                                                         │
+     │ - Lookback var responses_lookback_days (default 3). Responses that      │
+     │   arrive later than the window, or changes to sittings, pupils or the   │
+     │   hierarchy, are not reflected in older partitions until dbt build      │
+     │   --full-refresh -s int_responses_enriched. A periodic full refresh, or │
+     │   a merge on changed dimension keys, goes under "What I'd do next".     │
+     │ - The source de_raw.responses is not partitioned (checked with bq       │
+     │   show), so each incremental run still scans the source in full. At     │
+     │   production scale the raw table should be partitioned on answered_at   │
+     │   too. This goes under "What I'd do next".                              │
+     │                                                                         │
+     │ Verification                                                            │
+     │                                                                         │
+     │ - uv run dbt build -s +int_responses_enriched: the first run is a full  │
+     │   build, and all tests should pass.                                     │
+     │ - Run uv run dbt build -s int_responses_enriched a second time. The     │
+     │   incremental path should succeed, and the tests (including the equal   │
+     │   rowcount) should still pass. Re-runnability is shown by an unchanged  │
+     │   row count.                                                            │
+     │ - bq show on henry_naish.int_responses_enriched (metadata only) should  │
+     │   show timePartitioning DAY on answered_at, clustering [pupil_id,       │
+     │   subject_id], and numRows = 63,707.                                    │
+     │ - uv run dbt compile -s int_responses_enriched and inspect the          │
+     │   incremental SQL in target/run/ to confirm the day-truncated window.   │
+     │ - uv run sqlfluff lint models/intermediate/.                            │
+     │                                                                         │
+     │ Delivery                                                                │
+     │                                                                         │
+     │ Two small commits (the model and its YAML, then the README notes).      │
+     │ Push, then gh pr create --base main with the                            │
+     │ what/why/decisions/verification/follow-ups. Do not merge.               │
+     ╰─────────────────────────────────────────────────────────────────────────╯
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ PR #5 brought in new README methodology. Let me check whether it changes
+  anything for this model.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ I've fetched main and updated the plan, which now rebases onto 8a32ec3 with
+  the new answered_date column and the existing incremental and clustering
+  settings. Local main stays as is until you approve, since plan mode is
+  read-only. · summary
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/create-an-intermediate-model-joyful-allen.md
+     · /plan to edit
+     Plan: int_responses_enriched (incremental intermediate model)
+
+     Context
+
+     Staging views over de_raw are merged to origin/main (PR #4). The next layer
+     needs one reusable, response-grain table that puts subject, sitting and
+     pupil context on every answered question. Marts (pupil-subject % correct,
+     then SATs scaled scores) build on it. responses will grow by more than 100m
+     rows, so the model is incremental, partitioned by answer date and
+     clustered on pupil + subject. Scope is enrichment only: no dedupe, no
+     filters, no scoring rules. Those decisions (README DQ #1–#3, soft deletes,
+     which sittings count) stay in marts.
+
+     PRs #4 (staging) and #5 (scaling methodology) are both merged; origin/main
+     is at 8a32ec3. PR #5 only changed the README and added analyses/profile_08:
+     no model changes. The methodology (README "SATs scaling method", Step 1)
+     sets what this model must carry for the downstream eligibility rules:
+     - for dedupe: session_id, question_id, answered_at, response_id
+     - for "known sitting": has_sitting
+     - for sitting type: session_type and style
+     - for the year-group range: year_group_at_sitting
+     - for the subject mapping: subject_name and subject_id
+     - for the entrance-exam share: session_type
+
+     Section 7 of the methodology plans a daily mart keyed on (pupil_id,
+     subject, answered_date), so this model also exposes answered_date.
+
+     Setup
+
+     - Fast-forward local main first: git checkout main && git pull --ff-only.
+       It is a fast-forward, so the main-protection hook shouldn't block it; if
+       it does, skip this step, because the worktree branches from origin/main
+       anyway.
+     - git worktree add ../atom-senior-de-feat-int-responses-enriched -b 
+       feat/int-responses-enriched origin/main
+     - In the worktree: copy .env from the main checkout, run uv sync and uv run
+       dbt deps.
+
+     Files
+
+     1. models/intermediate/int_responses_enriched.sql (new; remove
+        models/intermediate/.gitkeep)
+     2. models/intermediate/_intermediate__models.yml (new)
+     3. README.md: a short entry under the model or design section, plus
+        incremental notes (see below)
+
+     Model design
+
+     Grain: one row per response_id, so the row count equals
+     stg_de_raw__responses.
+
+     Config:
+     {{ config(
+         materialized='incremental',
+         incremental_strategy='insert_overwrite',
+         partition_by={'field': 'answered_at', 'data_type': 'timestamp',
+     'granularity': 'day'},
+         cluster_by=['pupil_id', 'subject_id'],
+         on_schema_change='fail',
+     ) }}
+     - timestamp + day makes BigQuery partition by timestamp_trunc(answered_at, 
+       day), which is daily partitioning on DATE(answered_at). A filter on
+       answered_at then prunes partitions without needing a derived column.
+     - Cluster on subject_id (a stable key, 1:1 with subject_name) rather than
+       the name.
+
+     Incremental window (deterministic, no current_timestamp):
+     {% if is_incremental() %}
+     where answered_at >= (
+         select timestamp_sub(timestamp_trunc(max(answered_at), day), interval
+     {{ var('responses_lookback_days', 3) }} day)
+         from {{ this }}
+     )
+     {% endif %}
+     - The window is anchored to the table's own max(answered_at), not the wall
+       clock, so re-runs on the same data give the same result.
+     - The window is truncated to a day boundary because insert_overwrite
+       replaces whole partitions. A mid-day cutoff would drop the earlier part
+       of that day.
+     - The filter goes in the responses import CTE, so only the response side is
+       windowed. The dimension tables are small and read in full.
+
+     CTEs (import → joined → final; explicit column lists):
+     - responses ← ref('stg_de_raw__responses') (windowed)
+     - sittings ← ref('stg_de_raw__assessment_sittings')
+     - hierarchy ← ref('stg_de_raw__course_hierarchy')
+     - pupils ← ref('stg_de_raw__pupils')
+     - final: responses left join to each of the others, so no response is lost
+       (1,433 responses have no sitting: DQ #3).
+
+     Output columns:
+
+     From: responses
+     Columns: response_id, pupil_id, session_id, question_id,
+       question_number, is_correct, is_no_attempt, seconds_taken,
+       answered_at
+     ────────────────────────────────────────
+     From: hierarchy
+     Columns: subject_id, subject_name, topic_id, subtopic_id, atom_id
+     ────────────────────────────────────────
+     From: sittings
+     Columns: assessment_id, session_type (from the sitting; the responses'
+       constant MOCK_TEST is dropped: DQ #1), style as sitting_style,
+       year_group_at_sitting, total_questions, is_complete as
+       is_sitting_complete, is_deleted as is_sitting_deleted, started_at as
+       sitting_started_at, finished_at as sitting_finished_at
+     ────────────────────────────────────────
+     From: pupils
+     Columns: is_deleted as is_pupil_deleted
+     ────────────────────────────────────────
+     From: derived (light)
+     Columns: answered_date = date(answered_at), the grain of the planned
+       daily mart; has_sitting = sittings.session_id is not null
+
+     No qualify or dedupe: repeat answers (DQ #1) are kept and resolved in
+     marts.
+
+     Tests and docs (_intermediate__models.yml)
+
+     - Model description: grain, incremental strategy, lookback var, and what is
+       deliberately not done here.
+     - Every column documented.
+     - response_id: unique, not_null.
+     - pupil_id, session_id, question_id, answered_at: not_null.
+     - subject_id: not_null (every question is in the hierarchy, per profiling).
+     - has_sitting: not_null.
+     - Model level: dbt_utils.equal_rowcount against
+       ref('stg_de_raw__responses'), which proves the joins neither fan out nor
+       drop rows.
+
+     README notes
+
+     - Lookback var responses_lookback_days (default 3). Responses that arrive
+       later than the window, or changes to sittings, pupils or the hierarchy,
+       are not reflected in older partitions until dbt build --full-refresh -s 
+       int_responses_enriched. A periodic full refresh, or a merge on changed
+       dimension keys, goes under "What I'd do next".
+     - For the mart PR: the dedupe "latest answer per (session_id, question_id)"
+       must look at a session's full history. Sittings can run for up to 47
+       days (DQ #9), so an incremental mart needs a lookback of at least the
+       longest sitting, or a re-scan keyed on the sessions that were touched.
+       This model keeps every attempt, so it doesn't constrain that choice.
+     - The source de_raw.responses is not partitioned (checked with bq show), so
+       each incremental run still scans the source in full. At production scale
+       the raw table should be partitioned on answered_at too. This goes under
+       "What I'd do next".
+
+     Verification
+
+     - uv run dbt build -s +int_responses_enriched: the first run is a full
+       build, and all tests should pass.
+     - Run uv run dbt build -s int_responses_enriched a second time. The
+       incremental path should succeed, and the tests (including the equal
+       rowcount) should still pass. Re-runnability is shown by an unchanged row
+       count.
+     - bq show on henry_naish.int_responses_enriched (metadata only) should show
+       timePartitioning DAY on answered_at, clustering [pupil_id, subject_id],
+       and numRows = 63,707.
+     - uv run dbt compile -s int_responses_enriched and inspect the incremental
+       SQL in target/run/ to confirm the day-truncated window.
+     - uv run sqlfluff lint models/intermediate/.
+
+     Delivery
+
+     Two small commits (the model and its YAML, then the README notes). Push,
+     then gh pr create --base main with the
+     what/why/decisions/verification/follow-ups. Do not merge.
+
+⏺ Bash(git checkout -q main && git pull -q --ff-only; git log --oneline -1; git
+      worktree add -q ../atom-senior-de-feat-int-responses-enriched -b
+      feat/int-responses-enr…)
+  ⎿  8a32ec3 Merge pull request #5 from henryn218/docs/scaling-methodology
+     cp: .env: No such file or directory
+     8a32ec3 Merge pull request #5 from henryn218/docs/scaling-methodology
+  ⎿  Deleted analyses/.gitkeep
+  ⎿  Updated .claude/CLAUDE.md +16 -1
+  ⎿  Updated README.md +189 -4
+  ⎿  Created analyses/.sqlfluff +6
+  ⎿  Created analyses/profile_01_grain.sql +99
+  ⎿  … +19 files changed
+     analyses/profile_02_duplicates_retakes.sql
+     analyses/profile_03_orphans.sql
+     analyses/profile_04_categorical_values.sql
+     +16 more
+  ⎿  (a git step in this command can move the working tree, so these may be
+     its changes, not edits) (ctrl+o to expand)
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/models/intermediate/int_responses_enriched.sql)
+  ⎿  Wrote 140 lines to
+     ~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enr
+     iched/models/intermediate/int_responses_enriched.sql
+      1 {#-
+      2     One row per response, enriched with its sitting, question hie
+        rarchy and pupil.
+      3     Enrichment only: no dedupe, no filters, no scoring rules (tho
+        se live in marts).
+      4 
+      5     Incremental: insert_overwrite on daily answered_at partitions
+        . Each run rebuilds
+      6     the last `responses_lookback_days` days (default 3) before th
+        e latest day already
+     … +134 lines (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/models/intermediate/_intermediate__models.yml)
+  ⎿  Wrote 97 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -int-responses-enriched/models/intermediate/_intermediate__models.yml
+      1 version: 2
+      2 
+      3 models:
+      4   - name: int_responses_enriched
+      5     description: >
+      6       One row per response (question answered), enriched with its
+         sitting, its place in
+      7       the course hierarchy, and its pupil. This is the response-g
+        rain building block for
+      8       marts such as daily pupil-subject performance and SATs scal
+     … +90 lines (~4 KB) (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The first build passed: 38 passed and 3 warnings, all of them known data
+  quality issues from staging. Now I'll run the incremental path and check the
+  table's metadata.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Lint passes now. Next I'll rebuild after the lint fix and confirm the
+  incremental window SQL that actually ran.
+
+  Ran 2 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ The incremental path is verified: the window is cut to a whole day, the row
+  count is stable across runs, and all tests pass. Now the README.
+
+  Created PR #6, ran 4 shell commands (ctrl+o to expand)
+
+⏺ I've built int_responses_enriched, run it twice in your dataset, and opened PR
+  #6: https://github.com/henryn218/atom-senior-de/pull/6. It isn't merged.
+
+  What the model does
+  - One row per response, joined to its sitting, its place in the course
+    hierarchy, and its pupil. All four inputs are refs to the staging models.
+  - The joins keep every response, so nothing is lost. A row-count test against
+    the staging responses proves the joins neither drop nor duplicate rows.
+  - It only enriches. Repeat answers to the same question are kept. The 1,433
+    responses with no matching sitting are kept and marked has_sitting = false.
+    Soft-deleted sittings and pupils are flagged, not filtered. Which rows count
+    towards scoring is left to the marts.
+  - session_type comes from the sitting. The responses' own value is always
+    MOCK_TEST, so I dropped it.
+  - I added an answered_date column for the planned daily mart.
+
+  How it's stored and updated
+  - Partitioned by day on answered_at, which is BigQuery's daily partitioning on
+    DATE(answered_at). Clustered on pupil_id and subject_id.
+  - Each run rebuilds whole days, from 3 days before the latest day already
+    loaded. The 3 is a dbt variable, responses_lookback_days.
+  - That window is measured from the table's own data, not today's date, so
+    running twice gives the same result.
+
+  Verification
+  - The first full build passed with 3 warnings, all known data-quality issues
+    from staging.
+  - The second run took the incremental path, and all 10 tests passed, including
+    the row-count match.
+  - bq show confirms 63,707 rows, partitioned by day and clustered as above.
+  - sqlfluff lint is clean.
+
+  Limits, also in the README under "What I'd do next"
+  - Responses that arrive more than 3 days late, and changes to sittings, pupils
+    or the hierarchy, only reach older days after a --full-refresh.
+  - The raw responses table isn't partitioned, so every run still reads all of
+    it.
+  - When the scoring mart keeps only the latest answer to each question, it will
+    need a lookback of at least 47 days, the longest a sitting has run.
+
+  Setup notes
+  - I fast-forwarded your local main to 8a32ec3 to pick up both merged PRs.
+  - The main checkout has no .env file, so I copied the one from the
+    feat/staging-models worktree into the new one.
+  - The work is in the worktree ../atom-senior-de-feat-int-responses-enriched.
+
+✻ Cooked for 4m 38s · done 22:16
+
+※ recap: You're building the dbt pipeline for SATs scores, and the incremental `int_responses_enriched` model is built, tested twice in BigQuery and open as PR #6. Next, review and merge PR #6, then we can start the scoring marts. (turn off recaps in /config)
+❯ /export                                                                       
+  ⎿  Conversation copied to clipboard
+
+❯ explain what the val 3 in the incremental block in the model is doing         
+
+⏺ The 3 is the lookback window: how many days of data, before the newest day
+  already in the table, each incremental run reloads.
+
+  where answered_at >= (
+      select timestamp_sub(
+          timestamp_trunc(max(existing.answered_at), day),   -- midnight of the
+  newest day in the table
+          interval {{ var('responses_lookback_days', 3) }} day  -- minus 3 days
+      )
+      from {{ this }} as existing
+  )
+
+  What happens on an incremental run
+
+  Say the newest response already in int_responses_enriched was answered at
+  2026-09-16 14:22:
+
+  1. max(existing.answered_at) gives 2026-09-16 14:22.
+  2. timestamp_trunc(…, day) cuts that back to midnight: 2026-09-16 00:00.
+  3. timestamp_sub(…, interval 3 day) gives 2026-09-13 00:00.
+  4. The run reads every staging response answered on or after 2026-09-13 00:00,
+     joins it to the other tables, and replaces the daily partitions for 13,
+     14, 15 and 16 September, plus any newer days. Partitions before 13
+     September aren't touched.
+
+  Why look back at all
+
+  If each run only loaded responses newer than the latest one already stored,
+  any response that arrived late would be skipped forever. For example, a tablet
+  syncs a day late and the row lands with yesterday's answered_at. Rebuilding
+  the last few days on every run picks those rows up. Because whole partitions
+  are overwritten rather than appended to, reloading the same days twice doesn't
+  create duplicates.
+
+  Why the window is measured from the table, not from today
+
+  The window is based on the data already loaded, not current_timestamp().
+  Running the model twice on the same source data therefore covers the same days
+  and gives the same result. That is the re-runnability the brief asks for.
+
+  Why cut back to midnight
+
+  insert_overwrite replaces a day's partition with whatever the run selected for
+  that day. If the cutoff were 2026-09-13 14:22, the 13 September partition
+  would be rebuilt from only the afternoon's rows, and the morning's rows would
+  be lost.
+
+  Why 3, and how to change it
+
+  3 is a judgement call:
+  - Larger: catches later-arriving data, but each run costs more.
+  - Smaller: cheaper, but more late rows are missed until a --full-refresh.
+
+  It isn't hard-coded. var('responses_lookback_days', 3) reads a dbt variable
+  and falls back to 3 if none is set. To override it for one run:
+
+  uv run dbt build -s int_responses_enriched --vars '{responses_lookback_days: 
+  7}'
+
+  To change it permanently, set it under vars: in dbt_project.yml.
+
+  The variable only affects incremental runs. The first build, or a
+  --full-refresh, skips the {% if is_incremental() %} block and loads
+  everything.
+
+✻ Cogitated for 15s · done 22:56
+
+❯ what happens if i do a back fill for data from say 6 months ago that turned   
+  out to eb wrong that lands in staging                                         
+
+⏺ A normal incremental run won't pick up the corrected data. The model would
+  keep the old, wrong rows for that period, and no test would fail.
+
+  Why
+
+  The incremental filter only reads responses with answered_at in the last 3
+  days before the newest day in the table. Corrected rows from 6 months ago fall
+  outside that window, so they are never read and their partitions are never
+  rewritten.
+
+  The tests may not notice either:
+  - If the backfill only changes values, such as fixing is_correct, the row
+    count and keys are unchanged. Every test passes and the table is silently
+    wrong.
+  - If it changes the number of rows, equal_rowcount fails, because staging now
+    differs from the table. That tells you something is stale, but not what.
+  - If it moves a response to a different day (a corrected answered_at), the new
+    day's row only lands if that day is inside the window. If it does land, the
+    old copy stays on the old day and unique on response_id fails.
+
+  How to fix it today
+
+  1. Full refresh. Simplest, and always correct.
+  uv run dbt build -s int_responses_enriched+ --full-refresh
+  This rebuilds the whole table from staging, and the + rebuilds the marts that
+  depend on it. That's trivial at today's ~64k rows. At 100m+ rows it's the
+  expensive option, but still the safe default.
+
+  2. Widen the lookback for one run.
+  uv run dbt build -s int_responses_enriched+ --vars '{responses_lookback_days: 
+  200}'
+  This rewrites every daily partition from about 200 days before the newest day
+  onwards. It's cheaper than a full refresh, but there are two traps:
+  - Days that become empty aren't cleared. dbt's insert_overwrite only replaces
+    partitions that appear in the new data. If the backfill removed every row
+    for a day, that day's partition isn't touched and its old rows stay.
+  - It also reprocesses everything between the backfill period and today. That's
+    wasteful when the correction covers a single week.
+
+  What I'd add
+
+  Add an explicit backfill range: two optional vars, backfill_start_date and
+  backfill_end_date. When they are set, the model reloads exactly those days
+  instead of the usual lookback window:
+
+  uv run dbt build -s int_responses_enriched+ \
+    --vars '{backfill_start_date: "2026-03-01", backfill_end_date: 
+  "2026-03-31"}'
+
+  To close the empty-day trap, the model would use dbt-bigquery's static
+  partitions config for that range, so every day in the range is overwritten
+  even if it's now empty. Responses moved to a day outside the range still need
+  the range to cover both the old and the new day, and the unique test would
+  catch it if it didn't.
+
+  Whichever route you take, the downstream marts must be rebuilt for the same
+  period too (int_responses_enriched+). Otherwise the scores stay built on the
+  old data.
+
+  Should I add the backfill vars to the model and a short "Backfilling" section
+  to the README on this branch?
+
+✻ Cogitated for 16s · done 22:56
+
+❯ yes add those. before you do can you also explain whether this model is       
+  genuinely idempotent?                                                         
+
+⏺ Is int_responses_enriched idempotent?
+
+  Yes, for repeated runs on unchanged input. But it doesn't always end up
+  matching a full rebuild, and that is the stronger property people often mean
+  by "idempotent".
+
+  What holds
+
+  Running it again changes nothing. If staging hasn't changed, a second run
+  computes the same window, rebuilds the same daily partitions, and writes the
+  same rows. Nothing is appended, so reruns can't create duplicates. The second
+  run in the PR showed this: same row count, all tests passing.
+
+  Each row depends only on its inputs. There's no current_timestamp(), no
+  randomness, and no row_number() without a tie-breaker. The joins are on keys
+  that are unique in staging (session_id, question_id and pupil_id, each tested
+  there). If a key ever became duplicated, the join would multiply rows, and the
+  equal_rowcount test would fail.
+
+  What doesn't hold
+
+  1. The result depends on the history of runs. An incremental table is built up
+  run by run. If staging changes outside the lookback window, the table drifts
+  from what a --full-refresh would produce. This includes late rows, corrected
+  rows (your backfill case), and changes to sittings, pupils or the hierarchy,
+  because each response is joined only once, when its day is loaded. Each run
+  still repeats cleanly; the table is just wrong in the same way each time.
+
+  2. Days that become empty keep their old rows. The current dynamic
+  insert_overwrite only replaces days that appear in the new data. If a
+  correction removes every row for a day, the old rows for that day stay.
+
+  3. One bad timestamp moves the window. The window is anchored to
+  max(answered_at) in the table. A single response with a far-future timestamp,
+  say 2099 from a device clock error, moves the window to 2099. Every later run
+  would then reload only days near 2099 and stop reloading recent days. No test
+  catches this today. A test that answered_at isn't in the future would; tests
+  can use the current time even though the model mustn't. I'll leave this as a
+  follow-up rather than add it now.
+
+  4. Reruns only give the same result if the source hasn't changed. Staging is a
+  view over the live source, so if the source changes between runs, the output
+  does too. That's expected, not an idempotency failure.
+
+  In short: reruns are safe and repeatable. A full refresh is the only thing
+  guaranteed to match the source. The backfill range below gives a cheaper,
+  exact fix for a known period, including days that become empty.
+
+  Now the backfill vars. First I'll check the branch state.
+
+  Ran 4 shell commands (ctrl+o to expand)
+
+⏺ dbt-bigquery's merge for a fixed list of days deletes every row in those days
+  before inserting, so empty days get cleared, which fixes problem 2. I'm
+  writing the backfill branch next. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/macros/get_backfill_days.sql)
+  ⎿  Wrote 45 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -int-responses-enriched/macros/get_backfill_days.sql
+       1 {% macro get_backfill_days() %}
+       2     {#-
+       3         Days to reload in a backfill run, from the vars `backfil
+         l_start_date` and
+       4         `backfill_end_date` (inclusive, 'YYYY-MM-DD', UTC days).
+       5 
+       6         Returns a list of 'YYYY-MM-DD' strings, or [] when neith
+         er var is set (a normal
+       7         incremental run). Fails at compile time if only one var
+         is set, a date doesn't
+     … +38 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Lint passes. Next I'll test the validation errors, a real backfill run, and a
+  normal run afterwards.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The backfill went as planned: the merge rewrote all 31 March days, all 10
+  tests pass, and the three bad-input cases fail at compile time. I'm running a
+  normal pass now to confirm the lookback path still works. · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The normal run is back on the lookback path: the compiled SQL has the 3-day
+  window and no March dates. Now I'll update the docs.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Pushed. Now I'll update the PR description to cover the backfill.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ I've added the backfill vars and pushed them to PR #6, with the description
+  updated.
+
+  How to run a backfill
+
+  uv run dbt build -s int_responses_enriched+ \
+    --vars '{backfill_start_date: "2026-03-01", backfill_end_date: 
+  "2026-03-31"}'
+
+  Both dates are inclusive UTC days. With them set, the model reloads exactly
+  those days. Without them, it does the normal 3-day lookback.
+
+  Days that become empty are cleared. In backfill mode the model hands dbt the
+  exact list of days. dbt then runs a merge that deletes every row in each
+  listed day and inserts the newly selected rows. A day whose rows were all
+  removed in the source is therefore cleared, which the normal run can't do. I
+  read the adapter's code and the SQL that actually ran to confirm this.
+
+  Verification
+  - I backfilled March 2026. The merge deleted all 31 listed days and inserted
+    that month's rows again, and all 10 tests passed, including equal_rowcount.
+  - The next normal run went back to the 3-day lookback, and its 10 tests
+    passed.
+  - A missing end date, an end date before the start, and a date that doesn't
+    parse each stop the run at compile time.
+  - sqlfluff lint is clean.
+
+  What changed
+  - macros/get_backfill_days.sql (new): checks the dates and turns them into a
+    list of days. I made it a macro so the daily incremental marts to come can
+    backfill the same way.
+  - int_responses_enriched.sql: picks backfill mode or normal mode.
+  - The model's YAML description now covers backfills.
+  - README: a new "Backfilling corrected history" section, the idempotency
+    limits explained above, and an item under "What I'd do next" about guarding
+    against future timestamps.
+
+  Caveats
+  - If a correction moves a response to a different day, the range must cover
+    both the old and the new day. If it doesn't, the unique test fails.
+  - If the correction is to a sitting, pupil or question rather than to
+    responses, back-fill the days whose responses it affects, or use
+    --full-refresh if that's unclear.
+  - I haven't added the not-in-the-future test. As it stands, one far-future
+    timestamp would stop normal runs reloading recent days. I can add it as a
+    warning-level test if you want.
+
+✻ Churned for 3m 10s · done 23:02
+
+❯ Is the backfill feature documented in the readme? Also - we might want to     
+  maintain overwritten rows for audit purposes, e.g. if a response outcome was  
+  incorrect, ingested, but then corrected at a later date. Rather than          
+  overwrite, it should soft-delete with a new column flag, and an ingested_at   
+  timestamp. This way we can keep track if a mark appears in the app that isn't 
+  consistent with a later mark that is corrected. Update the PR for this and    
+  also document in readme.                                                      
+
+⏺ Yes, the backfill is documented: it's the "Backfilling corrected history"
+  section under "Point-in-time and idempotency" in README.md. I'll confirm that,
+  then design the audit change.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I'm switching the model to keep every version: corrections soft-delete the old
+  row and insert a new one, reruns keep existing rows, and --full-refresh is
+  blocked by default to protect the audit history. · summary
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/macros/get_backfill_window.sql)
+  ⎿  Wrote 45 lines to ~/workspace/github.com/henryn218/atom-senior-de-feat
+     -int-responses-enriched/macros/get_backfill_window.sql
+       1 {% macro get_backfill_window() %}
+       2     {#-
+       3         The day range to reload in a backfill run, from the vars
+          `backfill_start_date` and
+       4         `backfill_end_date` (inclusive, 'YYYY-MM-DD', UTC days).
+       5 
+       6         Returns none when neither var is set (a normal increment
+         al run). Otherwise returns
+       7         {'start': 'YYYY-MM-DD', 'end_exclusive': 'YYYY-MM-DD'},
+         a half-open range ready for
+     … +38 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/models/intermediate/int_responses_enriched.sql)
+  ⎿  Couldn't write file
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Nothing has changed beyond my own last edit, so I'll write the new version
+  now.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-int-responses-enric
+       hed/models/intermediate/int_responses_enriched.sql)
+  ⎿  Added 182 lines, removed 35 lines
+       1  {#-
+       2 -    One row per response, enriched with its sitting, question h
+         -ierarchy and pupil.                                            
+       2 +    Responses enriched with their sitting, question hierarchy a
+         +nd pupil, **versioned for audit**.                             
+       3      Enrichment only: no dedupe, no filters, no scoring rules (t
+          hose live in marts).
+       4 
+       5 -    Incremental: insert_overwrite on daily answered_at partitio
+         -ns. Two modes:                                                 
+       5 +    Grain: one row per version of a response (`response_version
+         +_id`). The current version of                                  
+       6 +    each response has `is_superseded = false`. When a response'
+         +s values change in the source                                  
+       7 +    (e.g. `is_correct` corrected), the old version is not overw
+         +ritten: it is soft-deleted                                     
+       8 +    (`is_superseded = true`, `superseded_at`, `superseded_reaso
+         +n = 'corrected'`) and a new                                    
+       9 +    version is inserted with its own `ingested_at`. A response 
+         +that disappears from the source                                
+      10 +    is soft-deleted with `superseded_reason = 'removed_from_sou
+         +rce'`.                                                         
+      11 
+       7 -    - Normal run: rebuilds the last `responses_lookback_days` d
+         -ays (default 3) before                                         
+       8 -      the latest day already loaded. The window is anchored to 
+         -the table's own                                                
+       9 -      max(answered_at), not the wall clock, and truncated to a 
+         -day boundary so that                                           
+      10 -      whole partitions are replaced. Only days that have rows i
+         -n the window are                                               
+      11 -      replaced (dynamic partitions).                           
+      12 +    Incremental: insert_overwrite on daily answered_at partitio
+         +ns. Each run reads the window                                  
+      13 +    from staging and from this table, and rewrites the window's
+         + partitions with:                                              
+      14 +      carried_forward  : every existing row in the window not s
+         +uperseded by this run                                          
+      15 +                         (past versions, and current versions w
+         +hose values are unchanged)                                     
+      16 +      newly_superseded : current versions that changed or vanis
+         +hed, now flagged                                               
+      17 +      new_versions     : new responses, and new values of chang
+         +ed responses                                                   
+      18 +    With unchanged staging, the output equals what is already t
+         +here, so reruns are idempotent.                                
+      19 
+      13 -    - Backfill run (vars `backfill_start_date` and `backfill_en
+         -d_date`, inclusive):                                           
+      14 -      reloads exactly those days. The days are passed as static
+         - `partitions`, so every                                        
+      15 -      listed day is cleared and rewritten, including days that 
+         -are now empty.                                                 
+      20 +    Window:                                                    
+      21 +      - normal run: from `responses_lookback_days` (default 3) 
+         +days before the latest loaded day,                             
+      22 +        anchored to this table's own data (not the wall clock),
+         + truncated to a day boundary.                                  
+      23 +      - backfill run (vars `backfill_start_date`/`backfill_end_
+         +date`): exactly those days.                                    
+      24 
+      17 -    A first build or --full-refresh ignores both and loads ever
+         -ything.                                                        
+      25 +    --full-refresh is ignored unless `allow_audit_full_refresh:
+         + true` is also passed, because it                              
+      26 +    rebuilds from staging and discards all superseded versions.
+      27  -#}
+      28 
+      20 -{%- set backfill_days = get_backfill_days() -%}                
+      21 -{%- set backfill_partitions = [] -%}                           
+      22 -{%- for day in backfill_days -%}                               
+      23 -    {%- do backfill_partitions.append("timestamp('" ~ day ~ "')
+         -") -%}                                                         
+      24 -{%- endfor -%}                                                 
+      29 +{%- set business_columns = [                                   
+      30 +    'response_id', 'pupil_id', 'session_id', 'question_id', 'qu
+         +estion_number',                                                
+      31 +    'is_correct', 'is_no_attempt', 'seconds_taken', 'answered_a
+         +t', 'answered_date',                                           
+      32 +    'subject_id', 'subject_name', 'topic_id', 'subtopic_id', 'a
+         +tom_id',                                                       
+      33 +    'has_sitting', 'assessment_id', 'session_type', 'sitting_st
+         +yle', 'year_group_at_sitting',                                 
+      34 +    'total_questions', 'is_sitting_complete', 'is_sitting_delet
+         +ed',                                                           
+      35 +    'sitting_started_at', 'sitting_finished_at', 'is_pupil_dele
+         +ted',                                                          
+      36 +] -%}                                                          
+      37 +{%- set version_columns = ['record_hash', 'ingested_at', 'is_su
+         +perseded', 'superseded_at', 'superseded_reason'] -%}           
+      38 +{%- set all_columns = ['response_version_id'] + business_column
+         +s + version_columns -%}                                        
+      39 
+      40 +{#- One timestamp per dbt invocation: every version written by 
+         +this run shares it. -#}                                        
+      41 +{%- set run_ts_literal = "'" ~ run_started_at.isoformat() ~ "'"
+         + -%}                                                           
+      42 +                                                               
+      43 +{%- set backfill = get_backfill_window() -%}                   
+      44 +{%- set window_filter -%}                                      
+      45 +    {%- if backfill -%}                                        
+      46 +        answered_at >= timestamp('{{ backfill.start }}')       
+      47 +        and answered_at < timestamp('{{ backfill.end_exclusive 
+         +}}')                                                           
+      48 +    {%- else -%}                                               
+      49 +        answered_at >= (                                       
+      50 +            select                                             
+      51 +                timestamp_sub(                                 
+      52 +                    timestamp_trunc(max(existing.answered_at), 
+         +day),                                                          
+      53 +                    interval {{ var('responses_lookback_days', 
+         +3) }} day                                                      
+      54 +                )                                              
+      55 +            from {{ this }} as existing                        
+      56 +            where not existing.is_superseded                   
+      57 +        )                                                      
+      58 +    {%- endif -%}                                              
+      59 +{%- endset -%}                                                 
+      60 +                                                               
+      61  {{
+      62      config(
+      63          materialized='incremental',
+     ...
+      67              'data_type': 'timestamp',
+      68              'granularity': 'day',
+      69          },
+      35 -        partitions=(backfill_partitions if backfill_partitions 
+         -else none),                                                    
+      70          cluster_by=['pupil_id', 'subject_id'],
+      71          on_schema_change='fail',
+      72 +        full_refresh=(none if var('allow_audit_full_refresh', f
+         +alse) else false),                                             
+      73      )
+      74  }}
+      75 
+     ...
+      88          seconds_taken,
+      89          answered_at
+      90      from {{ ref('stg_de_raw__responses') }}
+      56 -                                                               
+      57 -    {% if is_incremental() and backfill_days %}                
+      58 -        -- backfill: exactly the requested days                
+      59 -        where                                                  
+      60 -            answered_at >= timestamp('{{ backfill_days[0] }}') 
+      61 -            and answered_at < timestamp_add(timestamp('{{ backf
+         -ill_days[-1] }}'), interval 1 day)                             
+      62 -    {% elif is_incremental() %}                                
+      63 -        -- normal run: lookback window before the latest loaded
+         - day                                                           
+      64 -        where answered_at >= (                                 
+      65 -            select                                             
+      66 -                timestamp_sub(                                 
+      67 -                    timestamp_trunc(max(existing.answered_at), 
+         -day),                                                          
+      68 -                    interval {{ var('responses_lookback_days', 
+         -3) }} day                                                      
+      69 -                )                                              
+      70 -            from {{ this }} as existing                        
+      71 -        )                                                      
+      91 +    {% if is_incremental() %}                                  
+      92 +        where {{ window_filter }}                              
+      93      {% endif %}
+      94 
+      95  ),
+     ...
+      133 
+      134  ),
+      135 
+      115 -final as (                                                    
+      136 +enriched as (                                                 
+      137 
+      138      select
+      139          -- response
+     ...
+      178      left join pupils
+      179          on responses.pupil_id = pupils.pupil_id
+      180 
+      160 -)                                                             
+      181 +),                                                            
+      182 
+      183 +-- Fingerprint of every enriched value: a new version is writt
+          +en when any of them changes.                                  
+      184 +hashed as (                                                   
+      185 +                                                              
+      186 +    select                                                    
+      187 +        {% for column in business_columns -%}                 
+      188 +            {{ column }},                                     
+      189 +        {% endfor -%}                                         
+      190 +        {{ dbt_utils.generate_surrogate_key(business_columns) 
+          +}} as record_hash                                             
+      191 +    from enriched                                             
+      192 +                                                              
+      193 +),                                                            
+      194 +                                                              
+      195 +{% if is_incremental() %}                                     
+      196 +                                                              
+      197 +    -- Every version already stored for the window, current an
+          +d superseded.                                                 
+      198 +    existing_versions as (                                    
+      199 +                                                              
+      200 +        select                                                
+      201 +            {% for column in all_columns -%}                  
+      202 +                {{ column }}{{ "," if not loop.last }}        
+      203 +            {% endfor %}                                      
+      204 +        from {{ this }}                                       
+      205 +        where {{ window_filter }}                             
+      206 +                                                              
+      207 +    ),                                                        
+      208 +                                                              
+      209 +    current_versions as (                                     
+      210 +                                                              
+      211 +        select                                                
+      212 +            {% for column in all_columns -%}                  
+      213 +                {{ column }}{{ "," if not loop.last }}        
+      214 +            {% endfor %}                                      
+      215 +        from existing_versions                                
+      216 +        where not is_superseded                               
+      217 +                                                              
+      218 +    ),                                                        
+      219 +                                                              
+      220 +    -- New responses, and new values of responses whose curren
+          +t version differs.                                            
+      221 +    new_versions as (                                         
+      222 +                                                              
+      223 +        select                                                
+      224 +            {{ dbt_utils.generate_surrogate_key(['hashed.respo
+          +nse_id', run_ts_literal]) }} as response_version_id,          
+      225 +            {% for column in business_columns -%}             
+      226 +                hashed.{{ column }},                          
+      227 +            {% endfor -%}                                     
+      228 +            hashed.record_hash,                               
+      229 +            timestamp({{ run_ts_literal }}) as ingested_at,   
+      230 +            false as is_superseded,                           
+      231 +            cast(null as timestamp) as superseded_at,         
+      232 +            cast(null as string) as superseded_reason         
+      233 +        from hashed                                           
+      234 +        left join current_versions                            
+      235 +            on hashed.response_id = current_versions.response_
+          +id                                                            
+      236 +        where                                                 
+      237 +            current_versions.response_id is null              
+      238 +            or current_versions.record_hash != hashed.record_h
+          +ash                                                           
+      239 +                                                              
+      240 +    ),                                                        
+      241 +                                                              
+      242 +    -- Current versions that changed or vanished from the sour
+          +ce: soft-deleted, never dropped.                              
+      243 +    newly_superseded as (                                     
+      244 +                                                              
+      245 +        select                                                
+      246 +            current_versions.response_version_id,             
+      247 +            {% for column in business_columns -%}             
+      248 +                current_versions.{{ column }},                
+      249 +            {% endfor -%}                                     
+      250 +            current_versions.record_hash,                     
+      251 +            current_versions.ingested_at,                     
+      252 +            true as is_superseded,                            
+      253 +            timestamp({{ run_ts_literal }}) as superseded_at, 
+      254 +            if(hashed.response_id is null, 'removed_from_sourc
+          +e', 'corrected') as superseded_reason                         
+      255 +        from current_versions                                 
+      256 +        left join hashed                                      
+      257 +            on current_versions.response_id = hashed.response_
+          +id                                                            
+      258 +        where                                                 
+      259 +            hashed.response_id is null                        
+      260 +            or hashed.record_hash != current_versions.record_h
+          +ash                                                           
+      261 +                                                              
+      262 +    ),                                                        
+      263 +                                                              
+      264 +    -- Everything else already stored: past versions, and curr
+          +ent versions that are unchanged.                              
+      265 +    carried_forward as (                                      
+      266 +                                                              
+      267 +        select                                                
+      268 +            {% for column in all_columns -%}                  
+      269 +                existing_versions.{{ column }}{{ "," if not lo
+          +op.last }}                                                    
+      270 +            {% endfor %}                                      
+      271 +        from existing_versions                                
+      272 +        left join newly_superseded                            
+      273 +            on existing_versions.response_version_id = newly_s
+          +uperseded.response_version_id                                 
+      274 +        where newly_superseded.response_version_id is null    
+      275 +                                                              
+      276 +    ),                                                        
+      277 +                                                              
+      278 +    final as (                                                
+      279 +                                                              
+      280 +        select * from carried_forward                         
+      281 +        union all                                             
+      282 +        select * from newly_superseded                        
+      283 +        union all                                             
+      284 +        select * from new_versions                            
+      285 +                                                              
+      286 +    )                                                         
+      287 +                                                              
+      288 +{% else %}                                                    
+      289 +                                                              
+      290 +    -- First build: every response gets its first version.    
+      291 +    final as (                                                
+      292 +                                                              
+      293 +        select                                                
+      294 +            {{ dbt_utils.generate_surrogate_key(['response_id'
+          +, run_ts_literal]) }} as response_version_id,                 
+      295 +            {% for column in business_columns -%}             
+      296 +                {{ column }},                                 
+      297 +            {% endfor -%}                                     
+      298 +            record_hash,                                      
+      299 +            timestamp({{ run_ts_literal }}) as ingested_at,   
+      300 +            false as is_superseded,                           
+      301 +            cast(null as timestamp) as superseded_at,         
+      302 +            cast(null as string) as superseded_reason         
+      303 +        from hashed                                           
+      304 +                                                              
+      305 +    )                                                         
+      306 +                                                              
+      307 +{% endif %}                                                   
+      308 +                                                              
+      309  select * from final
+⏺ Now the YAML: new grain, version columns, tests, and unit tests that simulate
+  a correction with synthetic rows.
+
+  Read 1 file, ran 2 shell commands (ctrl+o to expand)
+
+⏺ Lint is clean; I'm rebuilding my dev table once with the explicit opt-in to
+  get past the new full-refresh guard, then running the unit tests and a rerun
+  to check idempotency. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The guard worked: a plain --full-refresh was ignored, so the model ran
+  incrementally and stopped on the schema change, which is the safe outcome. One
+  unit test errored, so I'll check why.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The unit tests read the column list of this from the live table, which still
+  has the old layout. I'll rebuild the model first, then run the tests.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ The two expected rows listed different columns. The second row can't state
+  ingested_at, because that's the run's own timestamp. I'll compare the same
+  column set on both rows instead.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both unit tests pass, confirming that corrections keep the old version as
+  soft-deleted and that history is carried forward. Next I'll tidy a comment and
+  check idempotency on the real data. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both reruns leave the table at 63,707 rows, matching staging, with all 21
+  tests passing, so no duplicate rows were written. Next I'm moving on to the
+  README. · summary
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Pushed. I'm rewriting the PR description, since the grain and design have
+  changed.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Yes, the backfill is documented: it's the "Backfilling corrected history"
+  section in the README. I've now added the audit versioning on top of it. PR #6
+  is updated, with a new title and description:
+  https://github.com/henryn218/atom-senior-de/pull/6
+
+  How corrections work now
+  - One row per version of a response. The key is response_version_id. Filter
+    not is_superseded to get the current row for each response.
+  - A correction never overwrites. Say a mark was ingested as incorrect, shown
+    in the app, then corrected. The stored version gets is_superseded = true,
+    superseded_at, and superseded_reason = 'corrected'. A new version is
+    inserted with the corrected mark and its own ingested_at.
+  - Responses that vanish from the source are soft-deleted with
+    superseded_reason = 'removed_from_source', not dropped.
+  - A new version is written when any column changes. That includes the sitting,
+    pupil and question details, not just the mark.
+  - The table now has two time axes: answered_at (when the pupil answered) and
+    ingested_at / superseded_at (when the warehouse believed it).
+    - What the app could have shown at time T: ingested_at <= T and 
+      (superseded_at is null or superseded_at > T).
+    - Marks that were later corrected: superseded_reason = 'corrected' rows,
+      joined to the current version.
+
+  What changed in the design
+  - Runs keep every row. Each run still rewrites the days in its window, but
+    carries every stored row forward: past versions, and current versions that
+    haven't changed. Only changed or vanished responses get new rows.
+  - Still idempotent. A rerun on unchanged data writes exactly the rows already
+    stored, with the same ingested_at.
+  - Backfills record corrections. A backfill compares staging with what's
+    stored, in the same way as a normal run. Days can no longer become empty, so
+    I replaced the static-partition approach with a simpler date range (the
+    macro is now get_backfill_window).
+  - --full-refresh is now blocked, because it would wipe the history. A
+    deliberate rebuild needs --full-refresh --vars '{allow_audit_full_refresh: 
+    true}'. A backfill over the full date range does the same job and keeps the
+    history.
+
+  Verification
+  - Full-refresh guard: a plain --full-refresh was ignored. I then rebuilt my
+    dev table once with the opt-in, because its old layout no longer matched.
+  - Data tests: 21 pass. They include unique keys among current versions, a
+    row-count match against staging, and the flag, timestamp and reason columns
+    agreeing with each other.
+  - Unit tests: two, with made-up rows. A correction soft-deletes the old
+    version and adds a corrected one. Past versions are kept, and a vanished
+    response is soft-deleted.
+  - Idempotency: after a normal run and then a backfill over the whole date
+    range, the table still has 63,707 rows, the same as staging. So no extra
+    versions were written.
+  - Lint: sqlfluff is clean.
+
+  Things to know
+  - ingested_at is the time the dbt run started, because the raw tables have no
+    load timestamp. It records when dbt saw the correction, not when Atom
+    received it.
+  - If a correction moves a response to a different day, the backfill range must
+    cover both the old and the new day. If it doesn't, the uniqueness test on
+    current responses fails.
+  - Changing the table's columns now needs that explicit rebuild with the
+    opt-in, which loses history. Reading the corrected marks safely means a real
+    column change applied in BigQuery rather than a rebuild.
+
+  The README gains an "Audit trail" section, a rewritten idempotency section,
+  and an updated backfill section. Under "What I'd do next" it adds using a real
+  source load timestamp and a table of corrected marks for the app to show.
+
+✻ Worked for 7m 48s · done 23:14

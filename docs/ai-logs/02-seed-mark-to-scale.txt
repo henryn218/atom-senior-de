@@ -1,0 +1,255 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.337
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ Do some research online to find the score mappings from the raw marks to sat  
+  scaled scores. Add the sources you draw on to the readme. Try to find         
+  multiple years of scoring tables (maybe go back to 2024). Set the score       
+  mappings up as seeds in the dbt project.                                      
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Web Search("key stage 2 scaled score conversion tables 2025 gov.uk raw score")
+  ⎿  Did 1 search in 13s
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ GOV.UK's raw-to-scaled conversion tables are available as HTML for 2024–2026
+  but not 2023, and I've parsed all three years, so I'm writing the plan now. 
+  · summary
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/do-some-research-online-scalable-peacock.md 
+     · /plan to edit
+     Plan: KS2 raw → scaled score seeds (2024–2026)
+
+     Context
+
+     Step 1 of the brief maps a pupil's % correct onto the KS2 scaled-score
+     range (80–120). That needs the official GOV.UK raw-to-scaled conversion
+     tables as public reference data in seeds/. The user asked for several
+     years, going back to 2024. Several years let us average or choose across
+     years and show how much the tables move from year to year.
+
+     Research findings (verified by fetching and parsing the pages)
+
+     Year: 2024
+     URL: https://www.gov.uk/government/publications/key-stage-2-tests-2024-scal
+     ed-scores/2024-key-stage-2-scaled-score-conversion-tables
+     GPS (max 70) raw for 100: 35
+     Reading (max 50) raw for 100: 27
+     Maths (max 110) raw for 100: 54
+     ────────────────────────────────────────
+     Year: 2025
+     URL: https://www.gov.uk/government/publications/key-stage-2-tests-2025-scal
+     ed-scores/2025-key-stage-2-scaled-score-conversion-tables
+     GPS (max 70) raw for 100: 35
+     Reading (max 50) raw for 100: 28
+     Maths (max 110) raw for 100: 58
+     ────────────────────────────────────────
+     Year: 2026
+     URL: https://www.gov.uk/government/publications/key-stage-2-tests-2026-scal
+     ed-scores/2026-key-stage-2-scaled-score-conversion-tables
+     GPS (max 70) raw for 100: 34
+     Reading (max 50) raw for 100: 25
+     Maths (max 110) raw for 100: 56
+
+     - 2023 has no GOV.UK HTML page (404), so it is out of scope. A note goes in
+       "What I'd do next".
+     - 2024 and 2025 give the lowest marks as one row ("0-2 → No scaled score").
+       2026 lists 0, 1 and 2 separately. The minimum scaled score is 80 and the
+       maximum is 120. Several raw marks can share one scaled score, and the
+       top marks all map to 120.
+     - Science (sampled) and writing (teacher-assessed) have no scaled-score
+       tables. Only GPS, reading and maths can be mapped.
+
+     Steps
+
+     1. Worktree (per CLAUDE.md): git worktree add 
+        ../atom-senior-de-feat-ks2-scaled-score-seeds -b 
+        feat/ks2-scaled-score-seeds main, then uv sync, uv run dbt deps, and
+        copy .env.
+     2. Reproducible fetch script scripts/fetch_ks2_scaled_scores.py (standard
+        library only: urllib + html.parser, run with uv run python -I):
+        - For each year in [2024, 2025, 2026], fetch the GOV.UK page and parse
+          each <h2> subject heading and the <table> beneath it.
+        - Expand range rows like 0-2 / 0 - 2 into one row per raw mark, with an
+          empty scaled score.
+        - Map headings to subject_code: gps, reading, maths.
+        - Check that raw marks run 0..max with no gaps, that scaled scores stay
+          within 80–120, that scaled scores never decrease as raw marks rise,
+          and that the max marks are 70/50/110. Fail loudly if any check fails.
+        - Write the two seed CSVs, sorted deterministically.
+     3. Seeds
+        - seeds/ks2_scaled_score_conversion.csv has the grain (test_year, 
+          subject_code, raw_score), about 3 × 234 = 702 rows. Columns:
+          test_year, subject_code, raw_score, scaled_score (empty when there is
+          no scaled score).
+        - seeds/ks2_scaled_score_tests.csv has the grain (test_year, 
+          subject_code), 9 rows. Columns: test_year, subject_code, subject_name,
+          max_raw_score, source_url.
+        - seeds/_seeds.yml holds the descriptions (source cited), column_types
+          (int64/string), and these tests:
+          - dbt_utils.unique_combination_of_columns on each grain
+          - not_null on the key columns
+          - accepted_values on subject_code
+          - dbt_utils.accepted_range on scaled_score 80–120 and on raw_score ≥ 0
+          - a relationship from conversion (test_year, subject_code) to tests.
+            This uses a surrogate key or a singular test, because relationships
+            take one column.
+        - Singular test tests/assert_ks2_scaled_score_monotonic.sql returns rows
+          where the scaled score drops as the raw mark rises. It reads public
+          reference data only.
+        - Check that dbt_utils is in packages.yml, and add it if missing.
+        - Update seeds/README.md.
+     4. README:
+        - Add a "Reference data sources" section listing the three GOV.UK URLs,
+          the STA as publisher, the Open Government Licence v3.0, and the
+          retrieval date.
+        - In "SATs scaling method", note the facts that matter for mapping
+          later: 0–2 marks get no scaled score, the year-to-year thresholds in
+          the table above, and that only GPS, reading and maths can be mapped.
+        - In "What I'd do next", note pre-2024 years.
+     5. Commit and PR:
+        - Commit 1: the script.
+        - Commit 2: the seeds, YAML and tests.
+        - Commit 3: the README.
+        - Push, then gh pr create --base main with the what, why, decisions and
+          verification. Do not merge.
+
+     Verification
+
+     - uv run python -I scripts/fetch_ks2_scaled_scores.py runs, passes its own
+       checks, and running it twice gives byte-identical CSVs (git diff 
+       --exit-code).
+     - Spot-check a few rows against the pages, e.g. 2025 maths 109 → 120 and 58
+       → 100, and 2024 reading 27 → 100.
+     - uv run dbt build -s resource_type:seed+ (or dbt seed && dbt test -s 
+       ks2_scaled_score_conversion ks2_scaled_score_tests): every test passes.
+     - uv run sqlfluff lint tests/ is clean.
+
+     Out of scope / for later
+
+     - How Atom subjects map to KS2 tests, and turning % correct into a raw mark
+       (and which year's table to use). That belongs to the intermediate and
+       mart layers, which come next.
+     - Configuring the Data Agent Kit plugin (the SessionStart hook flagged it).
+       It isn't needed for this task, so run /dak:dak-setup separately if
+       wanted.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ Now the fetch script.
+
+⏺ Write(~/workspace/github.com/henryn218/atom-senior-de-feat-ks2-scaled-score-se
+       eds/scripts/fetch_ks2_scaled_scores.py)
+  ⎿  Wrote 163 lines to ~/workspace/github.com/henryn218/atom-senior-de-fea
+     t-ks2-scaled-score-seeds/scripts/fetch_ks2_scaled_scores.py
+       1 """Build the KS2 raw-to-scaled-score seeds from the official GOV
+         .UK tables.
+       2 
+       3 The Standards and Testing Agency (STA) publishes, each July, a t
+         able per KS2 test
+       4 converting a pupil's raw mark into a scaled score (80-120). This
+          script fetches
+       5 those pages, parses the HTML tables, validates them, and writes
+         two seed CSVs:
+       6 
+     … +157 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ 699 rows, which is 3 years × (71 + 51 + 111) marks. Spot checks match the
+  GOV.UK pages. Next I'm adding the seed YAML and tests.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ All 18 pass: 2 seeds and 16 tests. Next: lint, update the READMEs, and commit.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The linter's CV03 rule bans a trailing comma after the last select column, so
+  I'm following .sqlfluff's trailing-comma setting rather than the CLAUDE.md
+  wording. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the READMEs.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Before committing, I'll check the README claims against the seed data.
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Three commits are in, and running the script again gives byte-identical CSVs.
+  Next I'll push and open the PR.
+
+  Created PR #3 (ctrl+o to expand)
+
+⏺ The KS2 score tables for 2024, 2025 and 2026 are now seeds in the dbt project,
+  and the sources are in the README. The PR is
+  https://github.com/henryn218/atom-senior-de/pull/3, ready for your review (not
+  merged). It's on branch feat/ks2-scaled-score-seeds, in the worktree
+  ../atom-senior-de-feat-ks2-scaled-score-seeds.
+
+  Where the data comes from
+  - The Standards and Testing Agency publishes official raw-to-scaled conversion
+    tables on GOV.UK each year: 2024
+    (https://www.gov.uk/government/publications/key-stage-2-tests-2024-scaled-sc
+    ores/2024-key-stage-2-scaled-score-conversion-tables), 2025
+    (https://www.gov.uk/government/publications/key-stage-2-tests-2025-scaled-sc
+    ores/2025-key-stage-2-scaled-score-conversion-tables), 2026
+    (https://www.gov.uk/government/publications/key-stage-2-tests-2026-scaled-sc
+    ores/2026-key-stage-2-scaled-score-conversion-tables). They're Crown
+    copyright under the Open Government Licence, which the README notes.
+  - 2023 and earlier aren't on GOV.UK in the same format (the 2023 page doesn't
+    exist). I've put them under "What I'd do next" in the README.
+
+  What I added
+  - A script, scripts/fetch_ks2_scaled_scores.py: it downloads the GOV.UK
+    tables, checks them and writes the seed files. You don't edit the CSVs by
+    hand; running the script twice produces identical files.
+  - Two seeds:
+    - ks2_scaled_score_conversion: 699 rows, one per year, subject and raw mark.
+    - ks2_scaled_score_tests: 9 rows, giving each test's maximum mark and source
+      link.
+  - Tests:
+    - each row is unique and nothing is missing;
+    - every score is between 80 and 120;
+    - a higher mark never gets a lower score;
+    - every test has exactly one row for each mark from 0 to its maximum.
+  - README: a section on what the tables show, the list of sources, and the
+    next-steps item.
+
+  What the tables show (this will matter when we build the score mapping)
+  - Only three subjects have scaled scores: grammar, punctuation and spelling
+    (70 marks), reading (50) and maths (110). Writing and science don't.
+  - The mark needed to reach 100 (the expected standard) changes each year. For
+    reading it was 27, 28 and 25 out of 50 across 2024–26. That's why I kept all
+    three years.
+  - The tables aren't a straight line. Around 100 you need about 4 extra maths
+    marks per point; near the top, one mark is worth one point. So simply
+    stretching 0–100% onto 80–120 would give wrong scores.
+  - In every year, 0–2 marks get no scaled score. Those rows are kept with an
+    empty score.
+
+  Checks: all 18 dbt build steps passed (both seeds load and all 16 tests pass).
+  Spot checks against the GOV.UK pages match, and the linter is clean. No pupil
+  data was touched; everything here is public reference data.
+
+  Housekeeping
+  - I copied .env into the new worktree from the chore/source-profiling
+    worktree, because the main checkout doesn't have one.
+  - The Data Agent Kit plugin is still not set up (a startup hook flagged it).
+    This task didn't need it; run /dak:dak-setup if you want it.
+
+✻ Worked for 4m 19s · done 20:57
+
+※ recap: I've added the official GOV.UK KS2 raw-to-scaled score tables for 2024–2026 as dbt seeds, with tests and cited sources, and opened PR #3 with all checks passing. Next, you review and merge PR #3. (turn off recaps in /config)

@@ -1,0 +1,665 @@
+▗ ▗   ▖ ▖  Claude Code v2.1.337
+           Opus 5.5 · Claude Pro
+ ▘▘   ▝▝   ~/workspace/github.com/henryn218/atom-senior-de
+
+
+❯ In the analyses directory, write some profiling queries. To begin with check  
+  the schemas of each source table and add summaries of those schemas to        
+  claude.md so that further sesions have that context. Then, write some queries 
+  in the analyses directory to answer the followings questions: are the grains  
+  of each table in line with the project brief? are there lots of duplicates    
+  or retaken questions? Are there any orphan records (e.g. sittings with no     
+  pupil, missing course hierarchies etc.)? Are there any variants on subject    
+  labels (e.g. maths vs mathematics)? Are there any nulls or non-unique values  
+  where there shouldn't be? Are there pupils that do not show any testing       
+  activity at all? Feel free to ask me further questions about anything else    
+  you might find useful                                                         
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the schemas (metadata only, read-only).
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Answered Claude's questions:
+  ⎿  · Once the profiling analyses are written, should I also run them (dbt 
+     compile, then `bq query` on the compiled SQL — each one shown to you for 
+     approval; all aggregate-only) and write up the findings? → Run + record in 
+     README (Recommended)
+     · Schemas show `session_type` on both responses and sittings, `style` and 
+     `year_group_at_sitting` on sittings, and `atom_id` on course_hierarchy. 
+     Should the profiling also cover these beyond your listed questions? → Value
+     ranges/sanity, Sitting completeness, Cross-table consistency
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/in-the-analyses-directory-parsed-babbage.md 
+     · /plan to edit
+     Plan: source profiling analyses + schema context in CLAUDE.md
+
+     Context
+
+     Before building staging models we need to understand the four de_raw
+     sources: their real grain, duplicates/retakes, orphans, label variants,
+     nulls and inactive pupils. Findings go into the README's Data quality
+     section, and source schemas go into CLAUDE.md so later sessions have them.
+     Everything stays aggregate-only (data-governance rules in
+     .claude/CLAUDE.md).
+
+     Schemas found (from bq show, metadata only; no partitioning or clustering 
+     on any source)
+
+     - responses (63,707 rows): response_id, pupil_id, session_id, session_type,
+       question_id STRING; is_correct, is_no_attempt BOOL; seconds_taken,
+       question_number INT64; answered_at TIMESTAMP
+     - assessment_sittings (2,509): session_id, pupil_id, assessment_id,
+       session_type, style STRING; year_group_at_sitting, total_questions INT64;
+       is_complete, is_deleted BOOL; started_at, finished_at TIMESTAMP
+     - pupils (242): pupil_id STRING, is_deleted BOOL
+     - course_hierarchy (10,552): question_id, atom_id, subtopic_id, topic_id,
+       subject_id, subject_name STRING
+
+     All columns are NULLABLE. Join keys: responses.session_id →
+     sittings.session_id; pupil_id → pupils; question_id → course_hierarchy.
+
+     Steps
+
+     1. Worktree. git worktree add ../atom-senior-de-chore-source-profiling -b 
+        chore/source-profiling main, copy .env, then uv sync && uv run dbt deps.
+     2. CLAUDE.md. Add a "Source schemas" subsection under ## Data in
+        .claude/CLAUDE.md: one compact table per source with columns, types,
+        approximate row counts, presumed grain and join keys, and a note that
+        profiling findings live in the README and analyses/.
+     3. Analyses (analyses/profile_*.sql). Use {{ source('de_raw', …) }},
+        project SQL style (lowercase, CTEs, trailing commas). Each query returns
+        one long-format aggregate result (check_name, table_name, metric_value,
+        optional detail for low-cardinality labels only), so the output is
+        small, readable and holds no IDs. A header comment in each file states
+        the question and why the query is aggregate-only.
+        - profile_01_grain.sql: row count vs count(distinct …) for candidate
+          keys. responses: response_id, (session_id,question_id),
+          (pupil_id,session_id,question_id). sittings: session_id. pupils:
+          pupil_id. course_hierarchy: question_id, (question_id,atom_id), plus
+          questions mapping to more than one subject or topic.
+        - profile_02_duplicates_retakes.sql: exact duplicate rows (count(*) −
+          count(distinct to_json_string(t))), repeated response_id, the same
+          question answered more than once in a sitting, the same pupil+question
+          across sittings (retakes), and pupils re-sitting the same
+          assessment_id. Attempts distribution via approx_quantiles.
+        - profile_03_orphans.sql: responses with no sitting, no pupil, or a
+          question missing from the hierarchy; sittings with no pupil or no
+          responses; responses whose pupil_id or session_type disagrees with
+          their sitting; responses timed outside the sitting's start/finish
+          window; activity on is_deleted pupils or sittings.
+        - profile_04_categorical_values.sql: frequencies of subject_name (raw,
+          and as lower(trim()) normalised), the subject_id↔subject_name
+          cardinality both ways, and frequencies of session_type (both tables),
+          style and year_group_at_sitting.
+        - profile_05_nulls_and_ranges.sql: countif(col is null) for every column
+          (long format); blank strings in key columns; min/max of timestamps;
+          finished_at < started_at; seconds_taken quantiles plus negative or
+          extreme values; is_correct and is_no_attempt conflicts;
+          question_number min/max.
+        - profile_06_sitting_completeness.sql: total_questions vs actual
+          responses per sitting (counts of equal/fewer/more), split by
+          is_complete / is_deleted; max(question_number) vs total_questions.
+        - profile_07_inactive_pupils.sql: pupils with no sittings, no responses,
+          or only deleted/incomplete sittings, split by pupils.is_deleted.
+     4. Compile and lint. Run uv run dbt compile -s analyses (or each by name)
+        and uv run sqlfluff lint analyses/.
+     5. Run. For each compiled file in target/compiled/atom_sats/analyses/: run
+        bq query --dry_run first to check bytes, then bq query 
+        --use_legacy_sql=false --format=pretty < file. Show you the SQL and ask
+        your approval each time, since the outputs are counts or low-cardinality
+        labels only.
+     6. Write up. Fill README ## Data quality issues with a findings table
+        (issue / metric / proposed handling in staging, marked as proposed), and
+        add schema-level ambiguities to ## Assumptions as open questions.
+     7. Commit and PR. Make small commits (CLAUDE.md schemas; analyses; README
+        findings), push, then gh pr create --base main with what changed, why,
+        how it was verified and follow-ups. Do not merge.
+
+     Verification
+
+     - dbt compile succeeds for all analyses and sqlfluff lint analyses/ is
+       clean.
+     - Every query has a successful dry-run and returns only aggregate rows.
+       Check visually that no IDs appear in the output.
+     - README findings match the query outputs. CLAUDE.md schemas match bq show.
+
+  Listed 1 directory, ran 1 shell command · 1 failed (ctrl+o to expand)
+
+⏺ There's no .env in the main checkout, so I'll create one in the worktree from
+  .env.example, using the henry_naish dataset named in CLAUDE.md. The file is
+  git-ignored.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Now the CLAUDE.md schema section.
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        .claude/CLAUDE.md)
+  ⎿  File must be read first
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        .claude/CLAUDE.md)
+  ⎿  Added 16 lines, removed 1 line
+      51    - `pupils`: one row per pupil
+      52    - `course_hierarchy`: one row per question → subtopic → topic
+           → subject
+      53  - Target: `atom-analytics-candidates.henry_naish` (env var `DBT
+          _BQ_DATASET`; location **europe-west2**, same as `de_raw`). All
+           models go into this one dataset; `macros/generate_schema_name.
+          sql` ignores custom schemas.
+      54 -- Interpret tables as found. **Write down every ambiguity and d
+         -ata quality issue, and the decision taken**, in the README's As
+         -sumptions and Data quality sections.                           
+      54 +- Interpret tables as found (see source schemas below).        
+      55 
+      56 +### Source schemas (from `bq show`, metadata only)             
+      57 +                                                               
+      58 +Row counts are as of 2026-12-07. No source is partitioned or cl
+         +ustered, and every column is NULLABLE, so nothing is enforced a
+         +t source. These are the presumed grains. Profiling queries in `
+         +analyses/profile_*.sql` check them, and the findings live in th
+         +e README's Data quality section.                               
+      59 +                                                               
+      60 +| Table | Rows | Presumed grain | Columns (type) |             
+      61 +|---|---|---|---|                                              
+      62 +| `responses` | ~63.7k | one row per `response_id` (a question 
+         +answered in a sitting) | `response_id`, `pupil_id`, `session_id
+         +`, `session_type`, `question_id` (STRING); `is_correct`, `is_no
+         +_attempt` (BOOL); `seconds_taken`, `question_number` (INT64); `
+         +answered_at` (TIMESTAMP) |                                     
+      63 +| `assessment_sittings` | ~2.5k | one row per `session_id` | `s
+         +ession_id`, `pupil_id`, `assessment_id`, `session_type`, `style
+         +` (STRING); `year_group_at_sitting`, `total_questions` (INT64);
+         + `is_complete`, `is_deleted` (BOOL); `started_at`, `finished_at
+         +` (TIMESTAMP) |                                                
+      64 +| `pupils` | 242 | one row per `pupil_id` | `pupil_id` (STRING)
+         +; `is_deleted` (BOOL). No year group or school here: year group
+         + comes from `assessment_sittings.year_group_at_sitting` |      
+      65 +| `course_hierarchy` | ~10.6k | one row per `question_id` (to b
+         +e verified: `atom_id` may fan it out) | `question_id`, `atom_id
+         +`, `subtopic_id`, `topic_id`, `subject_id`, `subject_name` (STR
+         +ING) |                                                         
+      66 +                                                               
+      67 +Join keys: `responses.session_id` → `assessment_sittings.sessio
+         +n_id`; `pupil_id` (responses and sittings) → `pupils`; `respons
+         +es.question_id` → `course_hierarchy.question_id`. `pupil_id` an
+         +d `session_type` are denormalised onto `responses` and can disa
+         +gree with the sitting.                                         
+      68 +                                                               
+      69 +- Data-quality findings: **write down every ambiguity and data 
+         +quality issue, and the decision taken**, **Write down every amb
+         +iguity and data quality issue, and the decision taken**, in the
+         + README's Assumptions and Data quality sections.               
+      70 +                                                               
+      71  ## Model layers
+      72 
+      73  | Layer | Folder | Prefix | Materialisation | Responsibility |
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        .claude/CLAUDE.md)
+  ⎿  Added 1 line, removed 1 line
+      66 
+      67  Join keys: `responses.session_id` → `assessment_sittings.sessio
+          n_id`; `pupil_id` (responses and sittings) → `pupils`; `respons
+          es.question_id` → `course_hierarchy.question_id`. `pupil_id` an
+          d `session_type` are denormalised onto `responses` and can disa
+          gree with the sitting.
+      68 
+      69 -- Data-quality findings: **write down every ambiguity and data 
+         -quality issue, and the decision taken**, **Write down every amb
+         -iguity and data quality issue, and the decision taken**, in the
+         - README's Assumptions and Data quality sections.               
+      69 +- **Write down every ambiguity and data quality issue, and the 
+         +decision taken**, in the README's Assumptions and Data quality 
+         +sections.                                                      
+      70 
+      71  ## Model layers
+      72 
+
+⏺ Now the analyses. Each one returns long-format aggregate rows with columns
+  check_name, table_name, metric_value and detail.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+⏺ All seven compile. Next: a dry run of each in BigQuery to validate the SQL,
+  then lint.
+
+  Did not run 1 call (ctrl+o to expand)
+  ⎿  $ cd /Users/henrynaish/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling && export PATH="$HOME/google-cloud-sdk/bin:$PATH"; for f in target/compiled/atom_sats/analyses/profile_*.sql; do echo "== $(basename $f)"; bq query --dry_run --use_legacy_sql=false --location=europe-west2 "$…
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ try the dry run again                                                         
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The bq CLI hit a Python RecursionError on every file. That looks like the CLI
+  choking on the argument, possibly because the SQL starts with -- comments.
+  I'll pass the SQL on stdin instead.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Six of seven pass and each scans ≤15 MB. profile_05 has a grouping error, so
+  I'll look at the line it points to.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ BigQuery won't match the finished_at is null expression in the GROUP BY. I'll
+  group by is_complete only and count the nulls with countif.
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        analyses/profile_05_nulls_and_ranges.sql)
+  ⎿  File must be read first
+
+  Read 1 file, ran 2 shell commands (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        analyses/profile_05_nulls_and_ranges.sql)  ⎿  Added 7 lines, removed 3 lines
+      165          )
+      166      from sittings
+      167      union all
+      168 -    select 'is_complete x finished_at null', 'assessment_sitti
+          -ngs', count(*),                                               
+      169 -        format('is_complete=%t, finished_at_null=%t', is_compl
+          -ete, finished_at is null)                                     
+      168 +    select 'sittings by is_complete', 'assessment_sittings', c
+          +ount(*), format('is_complete=%t', is_complete)                
+      169      from sittings
+      171 -    group by is_complete, finished_at is null                 
+      170 +    group by is_complete                                      
+      171      union all
+      172 +    select 'finished_at null, by is_complete', 'assessment_sit
+          +tings', countif(finished_at is null),                         
+      173 +        format('is_complete=%t', is_complete)                 
+      174 +    from sittings                                             
+      175 +    group by is_complete                                      
+      176 +    union all                                                 
+      177      select 'total_questions range', 'assessment_sittings', nul
+           l,
+      178          format('%d .. %d', min(total_questions), max(total_que
+           stions))
+      179      from sittings
+
+⏺ The profile_05 fix is in; most lint noise comes from the deliberate union all
+  arms, so I'm relaxing AL03, LT09 and LT02 for analyses/ and auto-fixing the
+  rest. · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+⏺ Lint is clean and all seven pass the dry run. I'll commit this stage before
+  running anything.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both commits are in, and I'm about to run seven aggregate-only queries against
+  the data, starting with the grain check. Each bq query will ask for your
+  approval first. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Grains hold, but responses has 2,411 extra rows on (session, question). Next,
+  duplicates and retakes (profile_02):
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ No exact duplicates were found, but 2,082 questions were answered more than
+  once within a sitting, and no pupil saw the same question across sittings. I'm
+  checking orphaned records in profile_03 next. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The responses and sittings tables don't line up: 1,433 responses have no
+  sitting, 79 sittings have no responses (68 of them marked complete), and 1,608
+  responses are timestamped after their sitting finished. I suspect a
+  vocabulary mismatch in session_type, so I'm checking that with profile_04
+  next. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Subject labels check out, and session_type is a constant "MOCK_TEST" so its
+  mismatch is not a real problem. Some year groups (14, 15) don't exist in UK
+  schools, and I'm checking nulls and ranges next. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Sitting data is mostly clean, with a few nulls in started_at and finished_at,
+  some multi-week runs, and about 3.2k zero-second responses matching the
+  no-attempt rows. Next I'm checking sitting completeness in profile_06. 
+  · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ 747 sittings have more response rows than total_questions, and 49 have fewer
+  distinct questions than that total, though max(question_number) matches it in
+  all 2,428 complete sittings with responses. Next I'm checking the inactive
+  pupils in profile_07. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ All seven have run. Now I'll write the findings into the README.
+
+  Read 1 file (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        README.md)
+  ⎿  Added 24 lines, removed 2 lines
+      41 
+      42  ## Data quality issues
+      43 
+      44 -_TODO_                                                         
+      44 +Profiled with the aggregate-only queries in [`analyses/`](analy
+         +ses/) (`profile_01`–`profile_07`), run against `de_raw` on 2026
+         +-12-07. To re-run one, compile it with `dbt compile -s <name>`,
+         + then run `bq query --use_legacy_sql=false --location=europe-we
+         +st2 < target/compiled/atom_sats/analyses/<name>.sql`. The handl
+         +ing column is a **proposal**, to be confirmed when the staging 
+         +models are built.                                              
+      45 
+      46 +**Clean.** No exact duplicate rows. Primary keys are unique and
+         + non-null: `response_id`, `session_id`, `pupil_id`, and `questi
+         +on_id` in `course_hierarchy`, which has one row per question wi
+         +th exactly one atom → subtopic → topic → subject. Subject label
+         +s have no variants: 7 subjects, each with a 1:1 `subject_id`↔`s
+         +ubject_name`. Every response points to a known pupil and questi
+         +on, and every sitting points to a known pupil. No rows are soft
+         +-deleted (`is_deleted` is false everywhere). No response has `i
+         +s_correct` and `is_no_attempt` both true. No nulls apart from t
+         +hose listed below.                                             
+      47 +                                                               
+      48 +| # | Issue | Size | Proposed handling |                       
+      49 +|---|---|---|---|                                              
+      50 +| 1 | **Same question answered more than once in a sitting.** E
+         +ach repeat has its own `response_id` and the same `question_num
+         +ber`. | 2,082 session-question pairs; 2,411 extra rows (max 5 a
+         +nswers to one question); 747 complete sittings have more rows t
+         +han `total_questions` | Dedupe in staging to one answer per (`s
+         +ession_id`, `question_id`), keeping the **latest `answered_at`*
+         +* with `response_id` as tie-break. Open question: first or last
+         + answer? |                                                     
+      51 +| 2 | **Responses with no matching sitting** (`session_id` not 
+         +in `assessment_sittings`) | 1,433 rows | Keep in staging; flag 
+         +`has_sitting`. Exclude from sitting-based scores, since there i
+         +s no assessment, year group or completion status |             
+      52 +| 3 | **Sittings with no responses** | 79 (68 flagged `is_compl
+         +ete`) | Keep in the sittings model; they contribute nothing to 
+         +% correct |                                                    
+      53 +| 4 | **Responses timestamped after the sitting's `finished_at`
+         +** | 1,608 rows | Keep, since `answered_at` is the event time. 
+         +Possibly late sync or re-answers; check overlap with #1 |      
+      54 +| 5 | **`responses.session_type` is the constant `MOCK_TEST`.**
+         + Sittings use `summative_assessment` / `mock_session` / `entran
+         +ce_exam` | All 63,707 rows | Drop from responses; take `session
+         +_type` from the sitting |                                      
+      55 +| 6 | **Implausible `year_group_at_sitting`**: years 11, 14 and
+         + 15, against a primary range of 1–6 | 25 sittings (10 / 5 / 10)
+         + | Keep as found; flag out-of-range (outside 1–6) and exclude f
+         +rom KS2 scoring |                                              
+      56 +| 7 | **Null `started_at`** | 12 sittings | Fall back to `min(a
+         +nswered_at)` for point-in-time ordering |                      
+      57 +| 8 | **Null `finished_at`** | 13 sittings, all `is_complete = 
+         +false` | Expected for incomplete sittings |                    
+      58 +| 9 | **Very long sittings** (median 15 min; p99 ~34 days, max 
+         +~47 days) | tail | Treat a sitting as "as of" its responses' `a
+         +nswered_at`, not its start or finish |                         
+      59 +| 10 | **`seconds_taken` = 0 or null** | 3,156 zeros (≈ the 3,2
+         +79 no-attempts); 25 nulls | Not used for scoring; leave as is |
+      60 +| 11 | **Fewer distinct questions than `total_questions` in com
+         +plete sittings** | 49 complete sittings (9 have fewer rows than
+         + `total_questions`) | Score on questions actually answered; una
+         +nswered ones count as incorrect only if the sitting is complete
+         + (see Assumptions) |                                           
+      61 +| 12 | **Pupils with no activity** | 61 of 242 have no sittings
+         + and no responses; 17 more have sittings but no responses | Sti
+         +ll listed in the pupil dimension, with a null SATs score and a 
+         +flag, so that "every pupil" is visibly covered |               
+      62 +                                                               
+      63  ## Assumptions
+      64 
+      48 -_TODO_                                                         
+      65 +Open questions from profiling, to be settled in the staging and
+         + marts work:                                                   
+      66 
+      67 +- **Which sittings count towards SATs.** Sittings are `summativ
+         +e_assessment` (2,469; 103 assessments; mostly `fixed_question`,
+         + plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adap
+         +tive`) and `entrance_exam` (26). Proposal: use non-survey summa
+         +tive and mock sittings, and exclude surveys and entrance exams.
+      68 +- **Which subjects count.** The hierarchy covers English, Maths
+         +, Science, Verbal Reasoning, Non-Verbal Reasoning, Screeners an
+         +d Wellbeing. KS2 SATs cover English (reading, GPS) and Maths. P
+         +roposal: score English and Maths only, and keep the other subje
+         +cts in the wider marts.                                        
+      69 +- **Retakes.** 10 pupil-assessment pairs were sat more than onc
+         +e (max 3). No pupil saw the same question twice across sittings
+         +, so retakes appear to draw different questions. Proposal: ever
+         +y sitting counts, and point-in-time scores use the sittings up 
+         +to `as_of`.                                                    
+      70 +- **No-attempts** (`is_no_attempt`, 3,279 rows; never correct) 
+         +count as incorrect.                                            
+      71 +                                                               
+      72  ## Step 3: Predicting GCSE results
+      73 
+      74  _TODO_
+
+  Created PR #2, ran 2 shell commands, wrote 1 memory (ctrl+o to expand)
+
+⏺ I've added the source schemas to CLAUDE.md, written seven profiling queries in
+  analyses/, run them all with your approval, and written the findings into the
+  README. Everything is in PR #2
+  (https://github.com/henryn218/atom-senior-de/pull/2), on branch
+  chore/source-profiling in worktree ../atom-senior-de-chore-source-profiling. I
+  haven't merged it.
+
+  Answers to your questions:
+  - Do the grains match the brief? Yes. Each of the four tables has a unique,
+    non-null key: response_id, session_id, pupil_id, and question_id in
+    course_hierarchy (one row per question, each with exactly one subject).
+  - Duplicates or retaken questions?
+    - No exact duplicate rows.
+    - 2,082 questions were answered more than once in the same sitting (up to 5
+      times), which adds 2,411 extra rows. Each repeat has its own response_id.
+    - 10 pupils re-sat the same assessment, but no pupil ever saw the same
+      question in two different sittings.
+  - Orphans?
+    - 1,433 responses point to a sitting that doesn't exist.
+    - 79 sittings have no responses, and 68 of those are marked complete.
+    - Every response and sitting points to a known pupil, and every response to
+      a known question.
+    - 1,608 responses are timestamped after their sitting finished.
+  - Subject label variants? None. There are 7 subjects, each with exactly one ID
+    and one name. On responses, session_type is always MOCK_TEST, so it carries
+    no information; the sitting's session_type should be used instead.
+  - Nulls or non-unique values?
+    - 12 sittings have no started_at.
+    - 13 have no finished_at, all of them incomplete.
+    - 25 responses have no seconds_taken.
+    - Year groups 11, 14 and 15 appear in 25 sittings, which doesn't fit primary
+      school.
+    - No soft-deleted rows anywhere.
+  - Pupils with no testing activity? 61 of the 242 pupils have no sittings and
+    no responses. Another 17 have sittings but no responses.
+
+  Other changes:
+  - There was no .env in the main checkout, so I created one in the worktree
+    from .env.example, using the henry_naish dataset. It's git-ignored.
+  - I added analyses/.sqlfluff, which turns off three lint rules for the
+    profiling queries only. They return one check per union all row, which those
+    rules don't allow; the models keep the full rules.
+  - bq query "$(cat file)" crashes with a Python RecursionError, probably
+    because the files start with -- comments. Passing the SQL with < file works,
+    and I've saved that to memory.
+
+  Decisions for you (listed in the README's Assumptions section, with my
+  proposals marked as such):
+  1. Repeated answers to a question: do we keep the first or the last? I've
+     proposed the last.
+  2. Which sittings count towards SATs: I've proposed leaving out the 125
+     surveys and the 26 entrance exams.
+  3. Which subjects count: I've proposed English and Maths only. Science, Verbal
+     Reasoning, Non-Verbal Reasoning, Screeners and Wellbeing would stay in the
+     wider tables.
+
+  Two follow-ups are worth a quick aggregate query before we build the staging
+  models:
+  - Do the 1,433 responses with no sitting belong to the 17 pupils who have
+    sittings but no responses?
+  - Do the late timestamps overlap with the repeated answers?
+
+✻ Baked for 3m 26s · done 20:57
+
+※ recap: I profiled the source tables before we build the staging models. The queries are written and run, and the findings are in the README and PR #2. Next, you decide three things: first or last answer for repeated questions, which sittings count, and which subjects count. (turn off recaps in /config)
+
+❯ /export                                                                       
+  ⎿  Conversation copied to clipboard
+
+❯ The assignment specifically says that we need to map all subjects. Running a  
+  query against wellbeing and screener suggest that there is no correct /       
+  incorrect values there that are meaningful, we can definitely exclude those   
+  and document, but for others we can use a proxy. I would suggest mapping      
+  verbal reasoning to gps, anything marked 'english' to reading, and anything   
+  science or maths to mathematics. Make a note of this in the readme, and       
+  specifically suggest following up on whether any topic or subtopic ids in the 
+  course hierarchy can be used to identify readings vs gps at a later date.     
+  Make that change to the readme and then push to the pr                        
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        README.md)
+  ⎿  Added 1 line
+      59  | 10 | **`seconds_taken` = 0 or null** | 3,156 zeros (≈ the 3,2
+          79 no-attempts); 25 nulls | Not used for scoring; leave as is |
+      60  | 11 | **Fewer distinct questions than `total_questions` in com
+          plete sittings** | 49 complete sittings (9 have fewer rows than
+           `total_questions`) | Score on questions actually answered; una
+          nswered ones count as incorrect only if the sitting is complete
+           (see Assumptions) |
+      61  | 12 | **Pupils with no activity** | 61 of 242 have no sittings
+           and no responses; 17 more have sittings but no responses | Sti
+          ll listed in the pupil dimension, with a null SATs score and a
+          flag, so that "every pupil" is visibly covered |
+      62 +| 13 | **Wellbeing and Screeners have no meaningful correct/inc
+         +orrect values** | 93 + 181 questions in `course_hierarchy` | Ex
+         +cluded from SATs scoring (see the subject mapping under Assumpt
+         +ions) |                                                        
+      63 
+      64  ## Assumptions
+      65 
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        README.md)
+  ⎿  Added 14 lines, removed 1 line
+      66  Open questions from profiling, to be settled in the staging and
+           marts work:
+      67 
+      68  - **Which sittings count towards SATs.** Sittings are `summativ
+          e_assessment` (2,469; 103 assessments; mostly `fixed_question`,
+           plus 125 `survey`), `mock_session` (14; `adaptive` / `non_adap
+          tive`) and `entrance_exam` (26). Proposal: use non-survey summa
+          tive and mock sittings, and exclude surveys and entrance exams.
+      69 -- **Which subjects count.** The hierarchy covers English, Maths
+         -, Science, Verbal Reasoning, Non-Verbal Reasoning, Screeners an
+         -d Wellbeing. KS2 SATs cover English (reading, GPS) and Maths. P
+         -roposal: score English and Maths only, and keep the other subje
+         -cts in the wider marts.                                        
+      69 +- **Subject → KS2 SATs paper mapping (decided).** The brief ask
+         +s for a score in *every* subject. Atom's subjects don't match t
+         +he KS2 papers (Reading; Grammar, Punctuation and Spelling, GPS;
+         + Mathematics) one-to-one, so each scoreable Atom subject is map
+         +ped to the nearest KS2 paper as a **proxy**. That paper's GOV.U
+         +K raw-to-scaled table then converts the % correct.             
+      70 +                                                               
+      71 +  | Atom `subject_name` | KS2 paper used for scaling | Rational
+         +e |                                                            
+      72 +  |---|---|---|                                                
+      73 +  | English | Reading | The hierarchy has no reading-vs-GPS spl
+         +it at subject level, so all English is treated as reading |    
+      74 +  | Verbal Reasoning | GPS | Closest language-mechanics skill s
+         +et (vocabulary, word structure, spelling patterns) |           
+      75 +  | Maths | Mathematics | Direct match |                       
+      76 +  | Science | Mathematics | KS2 science has no scaled-score tes
+         +t; Mathematics is the closest numerical/reasoning proxy |      
+      77 +  | Wellbeing | not scored | No meaningful correct/incorrect va
+         +lues (checked by aggregate query) |                            
+      78 +  | Screeners | not scored | No meaningful correct/incorrect va
+         +lues (checked by aggregate query) |                            
+      79 +  | Non-Verbal Reasoning | _open: not yet mapped_ | Needs a dec
+         +ision |                                                        
+      80 +                                                               
+      81 +  The mapping lives in a seed, so it is explicit and easy to ch
+         +ange. Each pupil gets one scaled score per Atom subject, and th
+         +e score records which KS2 paper was used for scaling, so a prox
+         +y score is never confused with a like-for-like one.            
+      82 +  **Follow-up:** check whether any `topic_id` / `subtopic_id` i
+         +n `course_hierarchy` can tell Reading apart from GPS content wi
+         +thin English (and Verbal Reasoning). If so, English could be sp
+         +lit across the two papers instead of being treated wholesale as
+         + Reading. See "What I'd do next".                              
+      83  - **Retakes.** 10 pupil-assessment pairs were sat more than onc
+          e (max 3). No pupil saw the same question twice across sittings
+          , so retakes appear to draw different questions. Proposal: ever
+          y sitting counts, and point-in-time scores use the sittings up
+          to `as_of`.
+      84  - **No-attempts** (`is_no_attempt`, 3,279 rows; never correct)
+          count as incorrect.
+      85 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Update(~/workspace/github.com/henryn218/atom-senior-de-chore-source-profiling/
+        README.md)
+  ⎿  Added 1 line, removed 1 line
+      89 
+      90  ## What I'd do next
+      91 
+      92 -_TODO_                                                         
+      92 +- **Split English into Reading vs GPS.** Investigate whether `t
+         +opic_id` / `subtopic_id` in `course_hierarchy` identify reading
+         +-comprehension vs grammar/punctuation/spelling content, and if 
+         +so, replace the subject-level proxy mapping with a topic-level 
+         +one.                                                           
+      93 
+      94  ## AI usage
+      95 
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The subject mapping is in the README and pushed to PR #2
+  (https://github.com/henryn218/atom-senior-de/pull/2).
+
+  Changes to the README:
+  - Assumptions: the old "which subjects count" proposal is replaced with a
+    decided mapping:
+
+  | Atom subject         | KS2 paper used for scaling                         |
+  |----------------------|----------------------------------------------------|
+  | English              | Reading                                            |
+  | Verbal Reasoning     | GPS                                                |
+  | Maths                | Mathematics                                        |
+  | Science              | Mathematics (proxy)                                |
+  | Wellbeing, Screeners | Not scored: no meaningful correct/incorrect values |
+    The section says the mapping should live in a seed. It also says each score
+    should record which KS2 paper it was scaled against, so proxy scores aren't
+    mistaken for like-for-like ones.
+  - Follow-up (under Assumptions and in "What I'd do next"): check whether any
+    topic_id or subtopic_id in the course hierarchy can tell Reading apart from
+    GPS, so English could later be split across the two papers.
+  - Data quality table: a new row 13 records the Wellbeing and Screeners
+    exclusion.
+
+  Decision for you: Non-Verbal Reasoning (844 questions) isn't mapped yet, and
+  the README marks it as open. Mathematics is the most natural proxy, since it's
+  spatial and pattern reasoning. Shall I go with that, or exclude it?
+
+  The PR description's follow-ups still list "which subjects count" as
+  undecided. I can update it if you want.
+✻ Churned for 37s · done 21:40
